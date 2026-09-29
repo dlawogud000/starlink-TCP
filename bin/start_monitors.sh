@@ -11,10 +11,10 @@ source "$BASE_DIR/config/experiment.conf"
 mkdir -p "$OUT_DIR"
 mkdir -p "$TMP_ROOT"
 
-# # tcpdump
-# sudo tcpdump -i "$STARLINK_IFACE" -s "$TCPDUMP_SNAPLEN" -w "$OUT_DIR/ue_tcpdump.pcap" host "$SERVER_IP" \
-#   > "$OUT_DIR/tcpdump_stdout.log" 2>&1 &
-# echo $! > "$TMP_ROOT/tcpdump.pid"
+# tcpdump
+sudo tcpdump -i "$STARLINK_IFACE" -s "$TCPDUMP_SNAPLEN" -w "$OUT_DIR/ue_tcpdump.pcap" host "$SERVER_IP" \
+  > "$OUT_DIR/tcpdump_stdout.log" 2>&1 &
+echo $! > "$TMP_ROOT/tcpdump.pid"
 
 # ss / tcpinfo
 setsid bash -c "

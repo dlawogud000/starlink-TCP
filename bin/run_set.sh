@@ -165,7 +165,7 @@ trap on_int INT
 sudo sysctl -w net.ipv4.tcp_leo_rwnd_enable=1
 sudo sysctl -w net.ipv4.tcp_leo_dynamic_enable=0
 sudo sysctl -w net.ipv4.tcp_congestion_control=cubic
-for run in 1 2 3 4 5 ; do
+for run in 1 ; do
   run_one "cubic" "redhatv1" "$run"
   sleep 10
 done

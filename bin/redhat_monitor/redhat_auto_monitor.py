@@ -481,8 +481,11 @@ def build_probe_targets(args: argparse.Namespace) -> List[str]:
 
     selected_hops = unique(all_hops)
 
+    # Keep the interval-logging endpoint in the actual probe set.
+    # Putting it first also prevents max_targets truncation from dropping it.
     targets = unique(
-        explicit
+        [args.interval_log_target]
+        + explicit
         + bootstraps
         + selected_hops
     )
@@ -529,13 +532,16 @@ def sysctl_write(name: str, value: int, dry_run: bool) -> None:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
 
 
-def program_redhat(period_s: float, anchor_epoch_s: float, dry_run: bool) -> Tuple[int, int]:
+
+def program_redhat(period_s: float, anchor_epoch_s: float,prediction_guard_ms: Optional[int], dry_run: bool) -> Tuple[int, int]:
     period_ms = max(1, int(round(period_s * 1000.0)))
     anchor_ms = int(round(anchor_epoch_s * 1000.0))
     offset_ms = anchor_ms % period_ms
     # Set timing first; enable last so there is no interval with mixed parameters.
     sysctl_write("net.ipv4.tcp_leo_rwnd_period_ms", period_ms, dry_run)
     sysctl_write("net.ipv4.tcp_leo_rwnd_offset_ms", offset_ms, dry_run)
+    if prediction_guard_ms is not None: 
+        sysctl_write("net.ipv4.tcp_leo_dynamic_prediction_guard_ms", prediction_guard_ms, dry_run,)
     sysctl_write("net.ipv4.tcp_leo_rwnd_enable", 1, dry_run)
     sysctl_write("net.ipv4.tcp_leo_dynamic_enable", 1, dry_run)
     return period_ms, offset_ms
@@ -710,6 +716,97 @@ def stop_probe_processes(
     procs.clear()
 
 
+def plot_interval_log(csv_path: Path, plot_path: Path, target: str) -> None:
+    """Render reply-arrival interval vs monitor elapsed time.
+
+    The CSV deliberately does not record the long ACTIVE_SLEEP suspension as one
+    artificial interval because reset_probe_session() clears last_reply_ts before
+    probes restart.  Thus plotted samples correspond only to intervals actually
+    observed while ping for this target was running.
+    """
+    if not csv_path.exists():
+        print(f"[WARN] interval log not found: {csv_path}")
+        return
+
+    elapsed_s: List[float] = []
+    interval_s: List[float] = []
+
+    try:
+        with csv_path.open("r", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                try:
+                    x = float(row["elapsed_s"])
+                    y = float(row["interval_s"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if math.isfinite(x) and math.isfinite(y) and y > 0:
+                    elapsed_s.append(x)
+                    interval_s.append(y)
+    except OSError as e:
+        print(f"[WARN] failed to read interval log for plotting: {e}")
+        return
+
+    if not elapsed_s:
+        print(f"[WARN] no {target} interval samples to plot")
+        return
+
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception as e:
+        print(f"[WARN] matplotlib unavailable; interval CSV was still saved: {e}")
+        return
+
+    try:
+        plot_path.parent.mkdir(parents=True, exist_ok=True)
+        fig, ax = plt.subplots(figsize=(10, 4))
+        # Points avoid drawing misleading connecting lines across ACTIVE_SLEEP gaps.
+        ax.scatter(elapsed_s, interval_s, s=2)
+        ax.set_xlabel("Elapsed time (s)")
+        ax.set_ylabel("Ping reply interval (s)")
+        ax.set_title(f"Ping reply interval to {target}")
+        ax.grid(True, alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(plot_path, dpi=180, bbox_inches="tight")
+        plt.close(fig)
+        print(f"[PLOT] interval graph saved: {plot_path}")
+    except Exception as e:
+        print(f"[WARN] failed to create interval plot: {e}")
+
+def initial_phase_errors_ms(
+    events: Sequence[float],
+    anchor: float,
+    period: float,
+    tolerance_s: float,
+    max_samples: int,
+) -> List[float]:
+
+    valid = [
+        e for e in events
+        if phase_residual(e, anchor, period)
+        <= tolerance_s
+    ]
+
+    # Recent samples are more representative.
+    valid = sorted(valid)[-max_samples:]
+
+    errors_ms: List[float] = []
+
+    for event in valid:
+        error_s, _ = signed_phase_error(
+            event,
+            anchor,
+            period,
+        )
+
+        errors_ms.append(
+            abs(error_s) * 1000.0
+        )
+
+    return errors_ms
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
     p.add_argument(
@@ -739,8 +836,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--probe-interval-ms", type=float, default=20.0)
     p.add_argument("--min-baseline-samples", type=int, default=100)
     p.add_argument("--min-gap-ms", type=float, default=50.0)
-    p.add_argument("--gap-factor", type=float, default=2.3)
-    p.add_argument("--mad-sigma", type=float, default=7.0)
+    p.add_argument("--gap-factor", type=float, default=2.1)
+    p.add_argument("--mad-sigma", type=float, default=6.0)
     p.add_argument("--event-merge-ms", type=float, default=500.0)
     p.add_argument("--cross-target-ms", type=float, default=100.0)
     p.add_argument("--min-targets", type=int, default=2)
@@ -815,6 +912,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--validation-min-events", type=int, default=3,
                    help="Minimum phase-consistent events required for validation success.")
 
+    # Diagnostics / bounded learning.
+    p.add_argument("--interval-log-target", default="1.1.1.1",
+                   help="Probe target whose reply intervals are written to a dedicated CSV/plot.")
+    p.add_argument("--interval-log", default=None,
+                   help="Path for interval CSV. Default: next to --log.")
+    p.add_argument("--interval-plot", default=None,
+                   help="Path for interval PNG. Default: next to --log.")
+    p.add_argument("--max-learning-seconds", type=float, default=300.0,
+                   help=("Maximum time allowed in one LEARNING episode before the monitor exits. "
+                         "Set 0 to disable the timeout."))
+
     p.add_argument("--manage-enable", action="store_true",
                    help="Actually enable/disable RedHAT based on detector state")
     p.add_argument("--dry-run", action="store_true")
@@ -839,6 +947,7 @@ def parse_args() -> argparse.Namespace:
     args.active_confirm_min_events = max(1, args.active_confirm_min_events)
     args.validation_min_events = max(1, args.validation_min_events)
     args.validation_interval_min = max(0.1, args.validation_interval_min)
+    args.max_learning_seconds = max(0.0, args.max_learning_seconds)
     return args
 
 
@@ -894,7 +1003,10 @@ def main() -> int:
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
+    start_wall = time.time()
+
     log_path = Path(args.log)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = log_path.open("w", newline="", buffering=1)
     writer = csv.writer(log_file)
     writer.writerow([
@@ -916,7 +1028,26 @@ def main() -> int:
             "", "", action, probe_mode,
         ])
 
-    start_wall = time.time()
+    safe_interval_target = re.sub(r"[^A-Za-z0-9_.-]+", "_", args.interval_log_target)
+    interval_log_path = (
+        Path(args.interval_log)
+        if args.interval_log
+        else log_path.with_name(f"{log_path.stem}_{safe_interval_target}_interval.csv")
+    )
+    interval_plot_path = (
+        Path(args.interval_plot)
+        if args.interval_plot
+        else log_path.with_name(f"{log_path.stem}_{safe_interval_target}_interval.png")
+    )
+    interval_log_path.parent.mkdir(parents=True, exist_ok=True)
+    interval_file = interval_log_path.open("w", newline="", buffering=1)
+    interval_writer = csv.writer(interval_file)
+    interval_writer.writerow([
+        "wall_time", "reply_epoch", "elapsed_s", "interval_s", "interval_ms", "probe_mode"
+    ])
+    print(f"[INTERVAL] target={args.interval_log_target} csv={interval_log_path}")
+    print(f"[INTERVAL] plot={interval_plot_path}")
+
     learning_started_wall = start_wall
     writer.writerow([
         start_wall, "start", "", "", "", "", "", "", "", "", "",
@@ -955,6 +1086,7 @@ def main() -> int:
 
     logged_common_events = set()
     next_analysis = time.monotonic() + args.analysis_every
+    termination_reason = "signal-or-normal-exit"
 
     def reset_learning_target_stats() -> None:
         for st in states.values():
@@ -1066,6 +1198,29 @@ def main() -> int:
             now_mono_pre = time.monotonic()
             now_wall_pre = time.time()
 
+            # Bound every LEARNING episode.  If no stable periodic pattern is found
+            # in time, exit instead of probing indefinitely.  The experiment runner
+            # can then retry from a clean state.
+            if (
+                not active
+                and args.max_learning_seconds > 0
+                and now_wall_pre - learning_started_wall >= args.max_learning_seconds
+            ):
+                termination_reason = "learning-timeout"
+                elapsed_learning = now_wall_pre - learning_started_wall
+                print(
+                    f"[TIMEOUT] LEARNING exceeded {args.max_learning_seconds:.1f}s "
+                    f"(elapsed={elapsed_learning:.1f}s); exiting monitor"
+                )
+                log_simple(
+                    now_wall_pre,
+                    "learning_timeout",
+                    f"elapsed={elapsed_learning:.3f}s",
+                    probe_mode,
+                    locked_period,
+                )
+                break
+
             # ACTIVE_SLEEP does no continuous probing.  Wake only for scheduled validation.
             if (
                 active
@@ -1103,7 +1258,10 @@ def main() -> int:
                 m = PING_TS_RE.match(line)
                 if not m:
                     continue
+                if " bytes from " not in line:
+                    continue
                 ts = float(m.group(1))
+                previous_reply_ts = states[target].last_reply_ts
                 candidate = states[target].add_reply(
                     ts,
                     min_baseline_samples=args.min_baseline_samples,
@@ -1112,6 +1270,22 @@ def main() -> int:
                     mad_sigma=args.mad_sigma,
                     merge_gap_s=args.event_merge_ms / 1000.0,
                 )
+
+                if target == args.interval_log_target and previous_reply_ts is not None:
+                    reply_interval_s = ts - previous_reply_ts
+                    # Match TargetState.add_reply() validity bounds.  The first reply
+                    # after a suspended probe session is excluded because
+                    # reset_probe_session() clears last_reply_ts.
+                    if 0 < reply_interval_s <= 10.0:
+                        interval_writer.writerow([
+                            time.time(),
+                            f"{ts:.9f}",
+                            f"{ts - start_wall:.9f}",
+                            f"{reply_interval_s:.9f}",
+                            f"{reply_interval_s * 1000.0:.6f}",
+                            probe_mode,
+                        ])
+
                 if candidate:
                     ev, dt, threshold = candidate
                     print(
@@ -1283,6 +1457,43 @@ def main() -> int:
                     phase_error_history.clear()
                     phase_abs_error_history.clear()
 
+                    initial_guard_ms: Optional[int] = None
+
+                    if args.auto_prediction_guard:
+                        learning_errors_ms = initial_phase_errors_ms(
+                            common_times,
+                            phase_anchor,
+                            locked_period,
+                            tolerance_s,
+                            args.prediction_guard_window,
+                        )
+
+                        phase_abs_error_history.extend(
+                            learning_errors_ms
+                        )
+
+                        initial_guard_ms = compute_prediction_guard_ms(
+                            learning_errors_ms,
+                            args.prediction_guard_safety_ms,
+                            args.prediction_guard_min_ms,
+                            args.prediction_guard_max_ms,
+                        )
+
+                        last_prediction_guard_ms = initial_guard_ms
+
+                        p95_ms = (
+                            percentile(learning_errors_ms, 95)
+                            if learning_errors_ms
+                            else 0.0
+                        )
+
+                        print(
+                            f"[GUARD-INIT] "
+                            f"samples={len(learning_errors_ms)} "
+                            f"p95={p95_ms:.1f}ms "
+                            f"guard={initial_guard_ms}ms"
+                        )
+
                     selected_targets = choose_active_targets(
                         states,
                         targets,
@@ -1301,7 +1512,7 @@ def main() -> int:
 
                     if args.manage_enable:
                         last_programmed = program_redhat(
-                            locked_period, phase_anchor, args.dry_run
+                            locked_period, phase_anchor, initial_guard_ms, args.dry_run
                         )
 
                     session_started_wall = now_wall
@@ -1484,8 +1695,10 @@ def main() -> int:
         stop_probe_processes(procs, selector)
         selector.close()
         log_file.close()
+        interval_file.close()
+        plot_interval_log(interval_log_path, interval_plot_path, args.interval_log_target)
 
-    return 0
+    return 3 if termination_reason == "learning-timeout" else 0
 
 
 if __name__ == "__main__":

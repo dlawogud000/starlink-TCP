@@ -131,6 +131,8 @@ plot_graphs() {
   python3 "$BASE_DIR/graph/pop_ping_interval.py" "$OUT_DIR"     > "$OUT_DIR/plot_pop_interval.stdout.log" 2>&1 || true
 
   python3 "$BASE_DIR/graph/pop_ping.py" "$OUT_DIR"     > "$OUT_DIR/pop_ping.stdout.log" 2>&1 || true
+
+  python3 "$BASE_DIR/graph/redhat_ping_interval.py" "$OUT_DIR"  > "$OUT_DIR/plot_redhat_ping_interval.stdout.log" 2>&1 || true
 }
 
 trap cleanup EXIT

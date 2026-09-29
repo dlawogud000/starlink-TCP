@@ -38,7 +38,7 @@ DIRECTION="${DIRECTION:-downlink}"
 FLOWS="${FLOWS:-2}"
 TRANSPORT="${TRANSPORT:-tcp}"
 
-PAIR_RUNS="${PAIR_RUNS:-3}"
+PAIR_RUNS="${PAIR_RUNS:-2}"
 BETWEEN_RUN_SLEEP="${BETWEEN_RUN_SLEEP:-30}"
 
 GATEWAY_IP="${GATEWAY_IP:-192.168.1.1}"
@@ -53,11 +53,12 @@ RESULT_DIR_WAIT_TIMEOUT="${RESULT_DIR_WAIT_TIMEOUT:-20}"
 
 # 1: random NORMAL/REDHAT order in each pair.
 # 0: fixed NORMAL -> REDHAT.
-RANDOMIZE_PAIR_ORDER="${RANDOMIZE_PAIR_ORDER:-1}"
+RANDOMIZE_PAIR_ORDER="${RANDOMIZE_PAIR_ORDER:-0}"
 
 # Monitor arguments common to both NORMAL and REDHAT.
 MONITOR_EXTRA_ARGS=(
   --interface "$STARLINK_IFACE"
+  --auto-prediction-guard
 )
 
 # Staging is needed because the timestamped experiment directory does not exist
@@ -127,11 +128,30 @@ stop_monitor() {
   if [[ -n "${MONITOR_PGID:-}" ]]; then
     log "[STOP] monitor process group=$MONITOR_PGID"
 
+    # Ask monitor to exit cleanly so it can generate the ping graph.
     sudo -n kill -INT -- "-$MONITOR_PGID" 2>/dev/null || true
-    sleep 1
-    sudo -n kill -TERM -- "-$MONITOR_PGID" 2>/dev/null || true
-    sleep 1
-    sudo -n kill -KILL -- "-$MONITOR_PGID" 2>/dev/null || true
+
+    local waited=0
+
+    while sudo -n kill -0 "$MONITOR_PGID" 2>/dev/null; do
+      if (( waited >= 50 )); then
+        break
+      fi
+
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+
+    if sudo -n kill -0 "$MONITOR_PGID" 2>/dev/null; then
+      log "[WARN] monitor did not exit after SIGINT; sending SIGTERM"
+      sudo -n kill -TERM -- "-$MONITOR_PGID" 2>/dev/null || true
+      sleep 1
+    fi
+
+    if sudo -n kill -0 "$MONITOR_PGID" 2>/dev/null; then
+      log "[WARN] monitor still alive; sending SIGKILL"
+      sudo -n kill -KILL -- "-$MONITOR_PGID" 2>/dev/null || true
+    fi
 
     wait "$MONITOR_PGID" 2>/dev/null || true
     MONITOR_PGID=""
@@ -166,6 +186,26 @@ move_monitor_artifacts_into_result() {
   fi
 
   log "[ARTIFACT] monitor files -> $result_dir"
+
+    local monitor_stage_dir=""
+
+  if [[ -n "${MONITOR_CSV:-}" ]]; then
+    monitor_stage_dir="$(dirname "$MONITOR_CSV")"
+  fi
+
+  if [[ -n "$monitor_stage_dir" ]]; then
+    if [[ -f "$monitor_stage_dir/ping_1.1.1.1_interval.csv" ]]; then
+      mv -f \
+        "$monitor_stage_dir/ping_1.1.1.1_interval.csv" \
+        "$result_dir/ping_1.1.1.1_interval.csv"
+    fi
+
+    if [[ -f "$monitor_stage_dir/ping_1.1.1.1_interval.png" ]]; then
+      mv -f \
+        "$monitor_stage_dir/ping_1.1.1.1_interval.png" \
+        "$result_dir/ping_1.1.1.1_interval.png"
+    fi
+  fi
 }
 
 cleanup_after_run() {
