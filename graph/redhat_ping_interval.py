@@ -83,8 +83,13 @@ def find_interval_csv(result_dir: Path, target: str) -> Optional[Path]:
     """Find the dedicated interval CSV without accidentally selecting POP logs."""
     safe = safe_target_name(target)
 
+    # preferred = [
+    #     result_dir / f"ping_{safe}_interval.csv",
+    #     result_dir / f"redhat_monitor_{safe}_interval.csv",
+    #     result_dir / f"{safe}_interval.csv",
+    # ]
     preferred = [
-        result_dir / f"ping_{safe}_interval.csv",
+        result_dir / f"interval.csv",
         result_dir / f"redhat_monitor_{safe}_interval.csv",
         result_dir / f"{safe}_interval.csv",
     ]
@@ -234,7 +239,7 @@ def main() -> int:
             out_path = result_dir / out_path
         out_path = out_path.resolve()
     else:
-        out_path = result_dir / f"ping_{safe}_interval.png"
+        out_path = result_dir / f"ping_{safe}_interval.pdf"
 
     try:
         elapsed_s, interval_s, modes = read_interval_csv(csv_path)
@@ -256,7 +261,7 @@ def main() -> int:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    fig, ax = plt.subplots(figsize=(10, 4))
+    fig, ax = plt.subplots(figsize=(5, 3))
 
     # Scatter is deliberate: ACTIVE_SLEEP creates time ranges in which the
     # monitor does not send ping, so connecting points would draw misleading
@@ -265,8 +270,11 @@ def main() -> int:
 
     ax.set_xlabel("Elapsed time (s)")
     ax.set_ylabel("Ping reply interval (s)")
-    ax.set_title(f"Ping reply interval to {args.target}")
+    #ax.set_title(f"Ping reply interval to {args.target}")
     ax.grid(True, alpha=0.3)
+
+    ax.set_xlim(left=30)
+    ax.set_xlim(right=120)
 
     if args.ymax is not None and args.ymax > 0:
         ax.set_ylim(bottom=0, top=args.ymax)

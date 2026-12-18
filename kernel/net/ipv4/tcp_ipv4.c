@@ -3510,7 +3510,7 @@ static int __net_init tcp_sk_init(struct net *net)
 	net->ipv4.sysctl_tcp_pingpong_thresh = 1;
 
 	// LEO rwnd control parameters
-	net->ipv4.sysctl_tcp_leo_rwnd_enable = 1;
+	net->ipv4.sysctl_tcp_leo_rwnd_enable = 0;
 	net->ipv4.sysctl_tcp_leo_rwnd_period_ms = 15000;
 	net->ipv4.sysctl_tcp_leo_rwnd_offset_ms = 12000;
 	net->ipv4.sysctl_tcp_leo_rwnd_pre_ms = 150;
@@ -3520,19 +3520,19 @@ static int __net_init tcp_sk_init(struct net *net)
 	net->ipv4.sysctl_tcp_leo_rwnd_recovery_ms=0;
 	net->ipv4.sysctl_tcp_leo_rwnd_fast_recovery=1;
 
-	net->ipv4.sysctl_tcp_leo_dynamic_enable = 1;
+	net->ipv4.sysctl_tcp_leo_dynamic_enable = 0;
 	net->ipv4.sysctl_tcp_leo_dynamic_sample_ms = 50;
 	net->ipv4.sysctl_tcp_leo_dynamic_freeze_guard_ms = 50;
 
 	net->ipv4.sysctl_tcp_leo_dynamic_pre_min_ms = 20;
-	net->ipv4.sysctl_tcp_leo_dynamic_pre_max_ms = 300;
+	net->ipv4.sysctl_tcp_leo_dynamic_pre_max_ms = 1000;
 
-	net->ipv4.sysctl_tcp_leo_dynamic_outage_min_ms = 10;
+	net->ipv4.sysctl_tcp_leo_dynamic_outage_min_ms = 20;
 	net->ipv4.sysctl_tcp_leo_dynamic_outage_max_ms = 80;
 	net->ipv4.sysctl_tcp_leo_dynamic_outage_guard_ms = 5;
 
-	net->ipv4.sysctl_tcp_leo_dynamic_drain_min_ms = 10;
-	net->ipv4.sysctl_tcp_leo_dynamic_drain_max_ms = 80;
+	net->ipv4.sysctl_tcp_leo_dynamic_drain_min_ms = 0;
+	net->ipv4.sysctl_tcp_leo_dynamic_drain_max_ms = 0;
 
 	net->ipv4.sysctl_tcp_leo_dynamic_fallback_rtt_ms = 70;
 	net->ipv4.sysctl_tcp_leo_dynamic_fallback_rate_mbps = 250;
@@ -3549,6 +3549,9 @@ static int __net_init tcp_sk_init(struct net *net)
 	net->ipv4.sysctl_tcp_leo_dynamic_recovery_min_ms = 20;
 	net->ipv4.sysctl_tcp_leo_dynamic_recovery_max_ms = 80;
 	net->ipv4.sysctl_tcp_leo_dynamic_recovery_enable = 1;
+
+	net->ipv4.sysctl_tcp_leo_dynamic_bdp_factor = 50;
+	net->ipv4.sysctl_tcp_leo_dynamic_quickack_pkts = 4;
 
 	return 0;
 }

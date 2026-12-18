@@ -246,6 +246,9 @@ void tcp_select_initial_window(const struct sock *sk, int __space, __u32 mss,
 		*rcv_wscale = clamp_t(int, ilog2(space) - 15,
 				      0, TCP_MAX_WSCALE);
 	}
+	if (tcp_leo_dynamic_active(sk))
+		*rcv_wscale =
+			min_t(__u8, *rcv_wscale, 8);
 	/* Set the clamp no higher than max representable value */
 	WRITE_ONCE(*__window_clamp,
 		   min_t(__u32, U16_MAX << (*rcv_wscale), window_clamp));
@@ -394,6 +397,61 @@ static u32 tcp_leo_rwnd_clamp(struct sock *sk, u32 cur_win, u32 new_win)
 	return new_win;
 }
 
+static u32 tcp_leo_finalize_window(struct sock *sk,
+				   u32 cur_win,
+				   u32 desired_win)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct net *net = sock_net(sk);
+	u32 scale;
+	u32 max_win;
+	u64 aligned;
+
+	/*
+	 * cur_win = remaining credit below the previously
+	 * advertised right edge:
+	 *
+	 *   old_edge - rcv_nxt
+	 *
+	 * Therefore advertising less than cur_win would move
+	 * the right edge backwards.
+	 */
+	desired_win = max(desired_win, cur_win);
+
+	scale = 1U << tp->rx_opt.rcv_wscale;
+
+	if (!tp->rx_opt.rcv_wscale &&
+	    READ_ONCE(
+		    net->ipv4.sysctl_tcp_workaround_signed_windows))
+		max_win = MAX_TCP_WINDOW;
+	else
+		max_win =
+			(U16_MAX << tp->rx_opt.rcv_wscale);
+
+	desired_win = min(desired_win, max_win);
+
+	/*
+	 * The TCP header carries:
+	 *
+	 *     window = advertised_bytes >> rcv_wscale
+	 *
+	 * Round UP, not down.  Rounding down could move the
+	 * actual wire right edge backwards by up to scale - 1 bytes.
+	 *
+	 * Store a value that is exactly representable on the wire.
+	 */
+	if (desired_win) {
+		aligned = ALIGN(
+			(u64)desired_win,
+			(u64)scale);
+
+		desired_win =
+			(u32)min_t(u64, aligned, max_win);
+	}
+
+	return desired_win;
+}
+
 /* Chose a new window to advertise, update state in tcp_sock for the
  * socket, and return result with RFC1323 scaling applied.  The return
  * value can be stuffed directly into th->window for an outgoing
@@ -404,69 +462,153 @@ static u16 tcp_select_window(struct sock *sk)
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct net *net = sock_net(sk);
 	u32 old_win = tp->rcv_wnd;
-	u32 cur_win, new_win;
+	u32 cur_win;
+	u32 new_win;
+	bool leo_enabled;
 	bool leo_dynamic;
+	bool leo_legacy;
+
+	leo_enabled =
+		READ_ONCE(
+			net->ipv4.sysctl_tcp_leo_rwnd_enable);
 
 	leo_dynamic =
-		READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_enable) &&
-		READ_ONCE(net->ipv4.sysctl_tcp_leo_dynamic_enable);
+		tcp_leo_dynamic_active(sk);
 
-	/* Make the window 0 if we failed to queue the data because we
-	 * are out of memory.
+	/*
+	 * Legacy controller is used only when RedHAT is enabled
+	 * but dynamic mode itself is disabled.
+	 *
+	 * If dynamic mode is enabled but this socket does not match
+	 * an allowed port, leave it as an ordinary Linux TCP socket.
 	 */
-	if (unlikely(inet_csk(sk)->icsk_ack.pending & ICSK_ACK_NOMEM)) {
+	leo_legacy =
+		leo_enabled &&
+		!READ_ONCE(
+			net->ipv4.sysctl_tcp_leo_dynamic_enable);
+
+	/*
+	 * Preserve Linux emergency OOM behavior.
+	 */
+	if (unlikely(
+	    inet_csk(sk)->icsk_ack.pending &
+	    ICSK_ACK_NOMEM)) {
+
 		tp->pred_flags = 0;
 		tp->rcv_wnd = 0;
 		tp->rcv_wup = tp->rcv_nxt;
 		return 0;
 	}
 
+	/*
+	 * Remaining credit below the previously advertised
+	 * right edge.
+	 */
 	cur_win = tcp_receive_window(tp);
+
+	/*
+	 * Ordinary Linux window calculated from receive-buffer state.
+	 */
 	new_win = __tcp_select_window(sk);
 
-	if (leo_dynamic)
-		new_win = tcp_leo_dynamic_target(sk, new_win);
-	else if (READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_enable))
-		new_win = tcp_leo_rwnd_clamp(sk, cur_win, new_win);
+	if (leo_dynamic) {
 
-	if (new_win < cur_win && !leo_dynamic) {
-		/* Danger Will Robinson!
-		 * Don't update rcv_wup/rcv_wnd here or else
-		 * we will not be able to advertise a zero
-		 * window in time.  --DaveM
-		 *
-		 * Relax Will Robinson.
+		/*
+		 * New dynamic RedHAT policy:
+		 * PRE / EDGE-HOLD / RECOVERY.
 		 */
-		if (!READ_ONCE(net->ipv4.sysctl_tcp_shrink_window) || !tp->rx_opt.rcv_wscale) {
-			/* Never shrink the offered window */
+		new_win =
+			tcp_leo_dynamic_target(
+				sk, new_win);
+
+		/*
+		 * Protocol-level hard safety.
+		 */
+		new_win =
+			tcp_leo_finalize_window(
+				sk, cur_win, new_win);
+
+		/* Feedback sees the final, representable, shrink-safe window. */
+		tcp_leo_feedback_window(sk, new_win);
+		tcp_leo_zero_window(sk, new_win);
+
+	} else if (leo_legacy) {
+
+		/*
+		 * Old fixed RedHAT policy only.
+		 * Do not use tcp_leo_rwnd_clamp().
+		 */
+		new_win =
+			tcp_leo_rwnd_target(
+				sk, new_win);
+
+		new_win =
+			tcp_leo_finalize_window(
+				sk, cur_win, new_win);
+
+	} else if (new_win < cur_win) {
+
+		/*
+		 * Unmodified Linux behavior for sockets that are not
+		 * controlled by RedHAT.
+		 */
+		if (!READ_ONCE(
+			    net->ipv4.sysctl_tcp_shrink_window) ||
+		    !tp->rx_opt.rcv_wscale) {
+
 			if (new_win == 0)
-				NET_INC_STATS(net, LINUX_MIB_TCPWANTZEROWINDOWADV);
-			new_win = ALIGN(cur_win, 1 << tp->rx_opt.rcv_wscale);
+				NET_INC_STATS(
+					net,
+					LINUX_MIB_TCPWANTZEROWINDOWADV);
+
+			new_win =
+				ALIGN(
+					cur_win,
+					1 <<
+					tp->rx_opt.rcv_wscale);
 		}
 	}
 
+	/*
+	 * For RedHAT paths new_win is already scaling-aligned,
+	 * so this state now corresponds to what can actually
+	 * be represented on the wire.
+	 */
 	tp->rcv_wnd = new_win;
 	tp->rcv_wup = tp->rcv_nxt;
 
-	/* Make sure we do not exceed the maximum possible
-	 * scaled window.
+	/*
+	 * Maximum representable receive window.
 	 */
 	if (!tp->rx_opt.rcv_wscale &&
-	    READ_ONCE(net->ipv4.sysctl_tcp_workaround_signed_windows))
-		new_win = min(new_win, MAX_TCP_WINDOW);
+	    READ_ONCE(
+		    net->ipv4.sysctl_tcp_workaround_signed_windows))
+		new_win =
+			min(new_win, MAX_TCP_WINDOW);
 	else
-		new_win = min(new_win, (65535U << tp->rx_opt.rcv_wscale));
+		new_win =
+			min(
+				new_win,
+				(U16_MAX <<
+				 tp->rx_opt.rcv_wscale));
 
-	/* RFC1323 scaling applied */
+	/*
+	 * Wire representation.
+	 */
 	new_win >>= tp->rx_opt.rcv_wscale;
 
-	/* If we advertise zero window, disable fast path. */
 	if (new_win == 0) {
 		tp->pred_flags = 0;
+
 		if (old_win)
-			NET_INC_STATS(net, LINUX_MIB_TCPTOZEROWINDOWADV);
+			NET_INC_STATS(
+				net,
+				LINUX_MIB_TCPTOZEROWINDOWADV);
+
 	} else if (old_win == 0) {
-		NET_INC_STATS(net, LINUX_MIB_TCPFROMZEROWINDOWADV);
+		NET_INC_STATS(
+			net,
+			LINUX_MIB_TCPFROMZEROWINDOWADV);
 	}
 
 	return new_win;

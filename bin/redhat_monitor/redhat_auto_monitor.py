@@ -15,14 +15,22 @@ Goals
 9) Log cross-target common events exactly once for later detector evaluation.
 10) Optionally force all probes through a user-selected Linux interface.
 11) Record the real monitor start time in the CSV for correct activation-delay evaluation.
-12) On activation, anchor to the newest phase-consistent common event.
-13) Do not disable immediately after activation: require an ACTIVE grace period.
-14) Disable only when BOTH the recent periodic signature is missing AND the current fit is bad.
+12) Fit offset robustly at the newest supported cycle.
+13) Confirm future cycles before enabling kernel control.
+14) Relearn after a failed time-bounded confirmation/validation session.
 15) Apply a short reactivation cooldown after a disable to avoid state flapping.
-16) Lock the learned period when ACTIVE using a median of recent good fits.
+16) Require stable good fits; lock a jointly fitted, quantized period.
 17) Never rewrite period_ms while ACTIVE.
 18) Resynchronize only offset_ms when phase error exceeds a threshold and cooldown.
 19) Return to LEARNING after sustained fundamental-period mismatch.
+20) Limit probe suspension according to period uncertainty.
+
+Fit CSV semantics: fit_ratio is excess phase support under a simple background
+model; one-cycle is observed consecutive-cycle coverage, score also weights
+cycle occupancy. These values are not posterior probabilities. Existing CLI,
+CSV headers, ping parsing and sysctl names are preserved. --skip-penalty remains
+accepted for compatibility; the lattice estimator uses occupancy instead.
+ACTIVE_CONFIRM is a provisional model; kernel control begins after confirmation.
 
 This program assumes the current kernel implementation uses:
   net.ipv4.tcp_leo_rwnd_enable
@@ -138,8 +146,8 @@ class TargetState:
         if dt <= threshold:
             return None
 
-        # Approximate the beginning of the missing-response interval.
-        event_ts = prev + med
+        # Estimate onset halfway between the last reply and the next expected one.
+        event_ts = prev + 0.5 * med
 
         if self.events and event_ts - self.events[-1] <= merge_gap_s:
             return None
@@ -159,6 +167,10 @@ class PeriodFit:
     p95_residual_s: float
     inliers: int
     intervals: int
+    anchor_s: Optional[float] = None
+    occupancy: float = 0.0
+    false_alarm_probability: float = 1.0
+    period_uncertainty_s: float = 0.0
 
 
 def percentile(values: Sequence[float], p: float) -> float:
@@ -239,44 +251,232 @@ def score_period(
     )
 
 
+def _phase_cluster(events: Sequence[float], period: float, tolerance_s: float) -> float:
+    """Densest circular phase window; no known period/offset is injected."""
+    origin = events[0]
+    phases = sorted((e - origin) % period for e in events)
+    doubled = phases + [p + period for p in phases]
+    left = 0
+    best = (0, 0)
+    for right in range(len(doubled)):
+        while doubled[right] - doubled[left] > 2.0 * tolerance_s:
+            left += 1
+        if left >= len(phases):
+            break
+        if right - left + 1 > best[1] - best[0]:
+            best = (left, right + 1)
+    return origin + median(doubled[best[0]:best[1]])
+
+
+def _slot_points(events: Sequence[float], period: float, anchor: float,
+                 tolerance_s: float) -> List[Tuple[int, float]]:
+    """One representative per predicted cycle, so a burst cannot add evidence."""
+    slots: Dict[int, List[float]] = {}
+    for e in events:
+        k = int(round((e - anchor) / period))
+        if abs(e - anchor - k * period) <= tolerance_s:
+            slots.setdefault(k, []).append(e)
+    return [(k, median(v)) for k, v in sorted(slots.items())]
+
+
+def _binomial_tail(n: int, k: int, p: float) -> float:
+    """Poisson-background screening approximation, not a calibrated network FAP."""
+    if k <= 0:
+        return 1.0
+    if p <= 0:
+        return 0.0
+    if p >= 1:
+        return 1.0
+    terms = [math.lgamma(n + 1) - math.lgamma(j + 1) - math.lgamma(n - j + 1)
+             + j * math.log(p) + (n - j) * math.log1p(-p)
+             for j in range(k, n + 1)]
+    top = max(terms)
+    return min(1.0, math.exp(top) * sum(math.exp(x - top) for x in terms))
+
+
+def _fit_lattice(events: Sequence[float], period: float,
+                 tolerance_s: float) -> Optional[PeriodFit]:
+    anchor = _phase_cluster(events, period, tolerance_s)
+    points: List[Tuple[int, float]] = []
+    for _ in range(3):
+        points = _slot_points(events, period, anchor, tolerance_s)
+        if len(points) < 3:
+            return None
+        # Theil-Sen slope from separated cycles. Use local coordinates to avoid
+        # cancellation of large epoch timestamps. Long baselines reduce drift.
+        selected = points if len(points) <= 48 else [
+            points[int(i * (len(points) - 1) / 47)] for i in range(48)]
+        slopes = [(b[1] - a[1]) / (b[0] - a[0])
+                  for i, a in enumerate(selected) for b in selected[i + 1:]
+                  if b[0] - a[0] >= 2]
+        if slopes:
+            period = median(slopes)
+        reference = points[-1][1]
+        anchor = reference + median([(e - reference) - k * period for k, e in points])
+    points = _slot_points(events, period, anchor, tolerance_s)
+    if len(points) < 3:
+        return None
+    ks = [k for k, _ in points]
+    gaps = [b - a for a, b in zip(ks, ks[1:])]
+    # If every observed slot is on the same coarser lattice, this candidate is
+    # an unsupported divisor. Do not invent an out-of-range fundamental.
+    divisor = 0
+    for gap in gaps:
+        divisor = math.gcd(divisor, gap)
+    if divisor > 1:
+        return None
+    first = min(int(round((events[0] - anchor) / period)), ks[0])
+    last = max(int(round((events[-1] - anchor) / period)), ks[-1])
+    slots = last - first + 1
+    occupancy = len(points) / slots
+    span = max(events[-1] - events[0], period)
+    chance = -math.expm1(-len(events) / span * 2.0 * tolerance_s)
+    # fit_ratio now means estimated excess phase support, not adjacent-gap fit.
+    # score combines this with cycle coverage; omissions are not k penalties.
+    purity = max(0.0, 1.0 - slots * chance / len(points))
+    score = purity * math.sqrt(occupancy)
+    residuals = [abs(e - anchor - k * period) for k, e in points]
+    # Conservative timing error floor includes finite timestamp/kernel resolution.
+    sigma = max(0.001, 1.4826 * mad([e - anchor - k * period for k, e in points]))
+    mean_k = sum(ks) / len(ks)
+    spread = math.sqrt(sum((k - mean_k) ** 2 for k in ks))
+    uncertainty = max(0.0005, 3.0 * sigma / max(1.0, spread))
+    newest_anchor = anchor + ks[-1] * period
+    return PeriodFit(
+        period_s=period, score=score, fit_ratio=purity,
+        one_cycle_ratio=sum(g == 1 for g in gaps) / len(gaps),
+        median_residual_s=median(residuals),
+        p95_residual_s=percentile(residuals, 95),
+        inliers=len(points), intervals=slots,
+        anchor_s=newest_anchor, occupancy=occupancy,
+        false_alarm_probability=_binomial_tail(slots, len(points), chance),
+        period_uncertainty_s=uncertainty,
+    )
+
+
 def estimate_period(
-    events: Sequence[float],
-    *,
-    min_period_s: float,
-    max_period_s: float,
-    tolerance_s: float,
-    max_multiple: int,
-    skip_penalty: float,
+    events: Sequence[float], *, min_period_s: float, max_period_s: float,
+    tolerance_s: float, max_multiple: int, skip_penalty: float,
 ) -> Optional[PeriodFit]:
-    if len(events) < 3:
+    """Fit a dominant event lattice with omissions and unrelated events.
+
+    Existing arguments/CSV columns remain available. skip_penalty is retained
+    for CLI compatibility; occupancy replaces the old missing-cycle penalty.
+    The analytic background test is a screening approximation. Independent
+    future-cycle confirmation is still required before programming the kernel.
+    """
+    times = sorted(set(float(e) for e in events if math.isfinite(e)))
+    if (len(times) < 6 or min_period_s <= 0 or max_period_s < min_period_s
+            or tolerance_s <= 0 or min_period_s <= 4 * tolerance_s):
         return None
-
-    intervals = [b - a for a, b in zip(events, events[1:]) if b > a]
-    if len(intervals) < 2:
-        return None
-
-    candidates = set()
-    # Generate possible fundamentals from adjacent event separations.  We do not
-    # assume that every reconfiguration was detected, so divide by k=1..M.
-    for dt in intervals:
-        for k in range(1, max_multiple + 1):
-            p = dt / k
-            if min_period_s <= p <= max_period_s:
-                candidates.add(round(p, 3))  # 1 ms grid is adequate for current sysctl.
-
-    best: Optional[PeriodFit] = None
-    for candidate in candidates:
-        fit = score_period(intervals, candidate, tolerance_s, max_multiple, skip_penalty)
-        if fit is None:
+    sample = times if len(times) <= 96 else [
+        times[int(i * (len(times) - 1) / 95)] for i in range(96)]
+    span = max(times[-1] - times[0], min_period_s)
+    # Pair votes include non-adjacent events. Bin width limits accumulated phase
+    # quantization error; refinement below supplies sub-bin precision.
+    width = max(0.0001, tolerance_s * min_period_s / (2.0 * span))
+    votes: Dict[int, List[float]] = {}
+    for i, start in enumerate(sample):
+        for end in sample[i + 1:i + 25]:
+            dt = end - start
+            for multiple in range(1, max(1, max_multiple) + 1):
+                candidate = dt / multiple
+                if min_period_s <= candidate <= max_period_s:
+                    votes.setdefault(int(round(candidate / width)), []).append(candidate)
+    ranked = sorted(votes.values(), key=lambda v: (-len(v), -median(v)))[:128]
+    best = None
+    # Account conservatively for phase search and repeated looks within a window.
+    trials = max(1, len(votes) * len(sample) * int(math.ceil(span / 5.0)))
+    for values in ranked:
+        fit = _fit_lattice(times, median(values), tolerance_s)
+        if fit is None or not min_period_s <= fit.period_s <= max_period_s:
             continue
-        if best is None or fit.score > best.score:
+        fit.false_alarm_probability = min(1.0, fit.false_alarm_probability * trials)
+        if fit.inliers < 6 or fit.false_alarm_probability > 0.01:
+            continue
+        if best is None or (fit.fit_ratio * fit.occupancy * math.sqrt(fit.inliers), fit.period_s) > (
+                best.fit_ratio * best.occupancy * math.sqrt(best.inliers), best.period_s):
             best = fit
-        elif best is not None and abs(fit.score - best.score) < 1e-9:
-            # Prefer the larger fundamental if scores tie: this also avoids subharmonics.
-            if fit.period_s > best.period_s:
-                best = fit
-
     return best
+
+
+class CommonEventTracker:
+    """Incremental cross-target consensus, independent of period-fit cadence.
+
+    A finalized event is immutable. Late supporters cannot move its timestamp
+    or produce another event. Epoch time groups observations; monotonic time
+    controls the short settling/expiry waits.
+    """
+
+    def __init__(self, tolerance_s: float, min_targets: int, window_s: float):
+        self.tolerance_s = max(0.0, tolerance_s)
+        self.min_targets = max(1, min_targets)
+        self.window_s = window_s
+        self.pending: List[dict] = []
+        self.sealed: Deque[dict] = collections.deque()
+
+    def clear(self) -> None:
+        self.pending.clear()
+        self.sealed.clear()
+
+    def _matches(self, group: dict, event: float) -> bool:
+        return max(group["last"], event) - min(group["first"], event) <= self.tolerance_s
+
+    def add(self, target: str, event: float, observed_mono: float) -> None:
+        if not math.isfinite(event):
+            return
+        # Use the same maximum-span test for open and finalized events.
+        # No rounded median timestamp is used as an event identity.
+        if any(self._matches(group, event) for group in self.sealed):
+            return
+        matching = [group for group in self.pending if self._matches(group, event)]
+        if matching:
+            group = min(matching, key=lambda g: abs(event - median(list(g["targets"].values()))))
+            if target not in group["targets"]:
+                group["targets"][target] = event
+                group["first"] = min(group["first"], event)
+                group["last"] = max(group["last"], event)
+        else:
+            self.pending.append({"first": event, "last": event,
+                                 "observed": observed_mono, "targets": {target: event}})
+
+    def ready(self, now_epoch: float, now_mono: float) -> List[Tuple[float, int, Tuple[str, ...]]]:
+        cutoff = now_epoch - self.window_s
+        while self.sealed and self.sealed[0]["last"] < cutoff:
+            self.sealed.popleft()
+        emitted = []
+        remaining = []
+        settle = self.tolerance_s if self.min_targets > 1 else 0.0
+        # A candidate's event time precedes its reply/observation time. Leave
+        # unmatched candidates available for slow replies from other targets.
+        expire = max(10.0, 2.0 * settle)
+        for group in self.pending:
+            age = now_mono - group["observed"]
+            if group["last"] < cutoff:
+                continue
+            if len(group["targets"]) >= self.min_targets and now_mono >= group["observed"] + settle:
+                supporters = tuple(sorted(group["targets"]))
+                record = (median(list(group["targets"].values())), len(supporters), supporters)
+                group["record"] = record
+                self.sealed.append(group)
+                emitted.append(record)
+            elif age <= expire:
+                remaining.append(group)
+        self.pending = remaining
+        # Replies may arrive out of event-time order.
+        self.sealed = collections.deque(sorted(self.sealed, key=lambda g: g["last"]))
+        return sorted(emitted)
+
+    def history(self, now_epoch: float) -> List[Tuple[float, int, Tuple[str, ...]]]:
+        cutoff = now_epoch - self.window_s
+        return sorted(group["record"] for group in self.sealed
+                      if group["record"][0] >= cutoff)
+
+    def timeout(self, now_mono: float, maximum: float = 0.25) -> float:
+        settle = self.tolerance_s if self.min_targets > 1 else 0.0
+        due = [group["observed"] + settle for group in self.pending
+               if len(group["targets"]) >= self.min_targets]
+        return min(maximum, max(0.0, min(due) - now_mono)) if due else maximum
 
 
 def cluster_common_events(
@@ -308,9 +508,7 @@ def cluster_common_events(
     cur: List[Tuple[float, str]] = [points[0]]
 
     for point in points[1:]:
-        center = median([x[0] for x in cur])
-
-        if point[0] - center <= tolerance_s:
+        if point[0] - cur[0][0] <= tolerance_s:
             cur.append(point)
         else:
             clusters.append(cur)
@@ -367,19 +565,39 @@ def signed_phase_error(event: float, anchor: float, period: float) -> Tuple[floa
 
 
 def choose_initial_anchor(events: Sequence[float], period: float, tolerance_s: float) -> Optional[float]:
-    if not events:
+    """Robust phase estimate at the newest supported cycle, at a fixed period."""
+    if len(events) < 6 or period <= 0:
         return None
-    best_anchor = None
-    best_inliers: List[float] = []
-    for anchor in events:
-        inliers = [e for e in events if phase_residual(e, anchor, period) <= tolerance_s]
-        if len(inliers) > len(best_inliers):
-            best_anchor = anchor
-            best_inliers = inliers
-    if best_anchor is None:
+    times = sorted(events)
+    anchor = _phase_cluster(times, period, tolerance_s)
+    points = _slot_points(times, period, anchor, tolerance_s)
+    if len(points) < 6:
         return None
-    # Return the latest inlier so conversion to offset_ms loses less context.
-    return max(best_inliers)
+    reference = points[-1][1]
+    anchor = reference + median([(e - reference) - k * period for k, e in points])
+    return anchor + points[-1][0] * period
+
+
+def normalize_confirmed_period(
+    events: Sequence[float], period: float, anchor: float, uncertainty: float,
+    tolerance: float, min_events: int, lower: float, upper: float,
+) -> Tuple[float, float]:
+    """Snap confirmed periods within 6 ms of a tenth, preserving cycle support."""
+    candidate = round(period, 1)
+    shift = abs(candidate - period)
+    if (not lower <= candidate <= upper or candidate <= 0 or not shift
+            or shift > 0.006 + 1e-12):
+        return period, anchor
+
+    # Keep the same supported cycles so rounding cannot hide a missed cycle.
+    points = _slot_points(events, period, anchor, tolerance)
+    if len(points) < max(6, min_events):
+        return period, anchor
+    offsets = [e - anchor - k * candidate for k, e in points]
+    correction = median(offsets)
+    if any(abs(offset - correction) > tolerance for offset in offsets):
+        return period, anchor
+    return candidate, anchor + correction + points[-1][0] * candidate
 
 
 def newest_phase_consistent_event(
@@ -833,10 +1051,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-route-targets", type=int, default=3)
     p.add_argument("--max-targets", type=int, default=5)
 
-    p.add_argument("--probe-interval-ms", type=float, default=20.0)
+    p.add_argument("--probe-interval-ms", type=float, default=50.0)
     p.add_argument("--min-baseline-samples", type=int, default=100)
     p.add_argument("--min-gap-ms", type=float, default=50.0)
-    p.add_argument("--gap-factor", type=float, default=2.1)
+    p.add_argument("--gap-factor", type=float, default=1.6)
     p.add_argument("--mad-sigma", type=float, default=6.0)
     p.add_argument("--event-merge-ms", type=float, default=500.0)
     p.add_argument("--cross-target-ms", type=float, default=100.0)
@@ -846,10 +1064,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--period-max", type=float, default=30.0)
     p.add_argument("--period-tolerance-ms", type=float, default=180.0)
     p.add_argument("--max-multiple", type=int, default=6)
-    p.add_argument("--skip-penalty", type=float, default=0.30)
+    p.add_argument("--skip-penalty", type=float, default=0.30,
+                   help="Compatibility option; lattice occupancy replaces the old skip penalty.")
     p.add_argument("--min-events", type=int, default=6)
-    p.add_argument("--min-score", type=float, default=0.70)
-    p.add_argument("--min-fit-ratio", type=float, default=0.70)
+    p.add_argument("--min-score", type=float, default=0.60)
+    p.add_argument("--min-fit-ratio", type=float, default=0.70,
+                   help="Minimum estimated excess phase support (not adjacent-gap coverage).")
     p.add_argument("--learn-seconds", type=float, default=120.0,
                    help="Minimum observation time before activation")
     p.add_argument("--analysis-window", type=float, default=300.0)
@@ -897,7 +1117,7 @@ def parse_args() -> argparse.Namespace:
 
     p.add_argument("--active-targets", type=int, default=3,
                    help="Number of best targets used during ACTIVE confirmation/validation.")
-    p.add_argument("--active-min-participation", type=float, default=0.70,
+    p.add_argument("--active-min-participation", type=float, default=0.60,
                    help="Minimum learning-stage common-event participation ratio for an ACTIVE target.")
 
     # Self-suspending probing policy.
@@ -1077,6 +1297,9 @@ def main() -> int:
     )
     last_prediction_guard_ms: Optional[int] = None
     period_mismatch_count = 0
+    locked_period_uncertainty = 0.0
+    locked_occupancy = 1.0
+    session_valid_slots = set()
 
     # Probe-session state for confirmation/periodic validation.
     session_started_wall: Optional[float] = None
@@ -1084,7 +1307,9 @@ def main() -> int:
     session_valid_events = 0
     next_validation_mono: Optional[float] = None
 
-    logged_common_events = set()
+    common_tracker = CommonEventTracker(
+        args.cross_target_ms / 1000.0, args.min_targets, args.analysis_window
+    )
     next_analysis = time.monotonic() + args.analysis_every
     termination_reason = "signal-or-normal-exit"
 
@@ -1117,6 +1342,7 @@ def main() -> int:
         phase_error_history.clear()
         phase_abs_error_history.clear()
         recent_good_period_fits.clear()
+        session_valid_slots.clear()
         last_prediction_guard_ms = None
         current_targets = list(targets)
         session_started_wall = None
@@ -1124,6 +1350,7 @@ def main() -> int:
         session_valid_events = 0
         next_validation_mono = None
         reset_learning_target_stats()
+        common_tracker.clear()
         learning_started_wall = now_wall
 
         if previous_period is not None:
@@ -1148,16 +1375,75 @@ def main() -> int:
     def enter_sleep(now_wall: float, now_mono: float, source: str) -> None:
         nonlocal probe_mode, next_validation_mono, session_started_wall
         nonlocal session_deadline_mono, session_valid_events
+        nonlocal last_programmed, last_kernel_resync_time
+        nonlocal locked_period, phase_anchor, locked_period_uncertainty, locked_occupancy
 
+        # Confirmation has already succeeded on the frozen model. Now use the
+        # longer baseline to refine timing once, before the first kernel write.
+        if (probe_mode == "ACTIVE_CONFIRM" and fit is not None
+                and fit.inliers >= args.min_events and fit.anchor_s is not None
+                and abs(fit.period_s - locked_period) <= max(
+                    0.005, 3.0 * locked_period_uncertainty)):
+            refined_period = max(0.001, round(fit.period_s * 1000.0) / 1000.0)
+            refined_anchor = choose_initial_anchor(
+                common_times, refined_period, args.period_tolerance_ms / 1000.0
+            )
+            if refined_anchor is not None and phase_residual(
+                    refined_anchor, phase_anchor, locked_period
+            ) <= args.period_tolerance_ms / 1000.0:
+                locked_period = refined_period
+                phase_anchor = refined_anchor
+                locked_period_uncertainty = fit.period_uncertainty_s
+                locked_occupancy = fit.occupancy
+        elif (probe_mode == "ACTIVE_VALIDATE" and fit is not None
+              and abs(fit.period_s - locked_period) < args.period_relearn_threshold_ms / 1000.0):
+            locked_period_uncertainty = max(
+                fit.period_uncertainty_s, abs(fit.period_s - locked_period))
+            locked_occupancy = fit.occupancy
+
+        if probe_mode == "ACTIVE_CONFIRM" and locked_period is not None and phase_anchor is not None:
+            original = locked_period
+            locked_period, phase_anchor = normalize_confirmed_period(
+                common_times, locked_period, phase_anchor, locked_period_uncertainty,
+                args.period_tolerance_ms / 1000.0, args.min_events,
+                args.period_min, args.period_max,
+            )
+            if locked_period != original:
+                print(f"[PERIOD] normalized {original:.6f}s to {locked_period:.6f}s")
+
+        # Confirmation uses new observations before any kernel enable/write.
+        if probe_mode == "ACTIVE_CONFIRM" and args.manage_enable:
+            if locked_period is None or phase_anchor is None:
+                raise RuntimeError("confirmation completed without a timing model")
+            last_programmed = program_redhat(
+                locked_period, phase_anchor, last_prediction_guard_ms, args.dry_run
+            )
+            last_kernel_resync_time = now_wall
+        if probe_mode == "ACTIVE_CONFIRM":
+            print(f"[STATE] ACTIVE confirmed period={locked_period:.6f}s anchor={phase_anchor:.6f}")
+            writer.writerow([
+                now_wall, "activate", "", f"{phase_anchor:.9f}", "", "", "",
+                f"{locked_period:.9f}", "", "", "", "ACTIVE",
+                last_programmed[0] if last_programmed else "",
+                last_programmed[1] if last_programmed else "",
+                f"{locked_period:.9f}", f"{locked_period:.9f}",
+                "", "", "confirmed", probe_mode,
+            ])
         stop_probe_processes(procs, selector)
         probe_mode = "ACTIVE_SLEEP"
         session_started_wall = None
         session_deadline_mono = None
         session_valid_events = 0
-        next_validation_mono = now_mono + args.validation_interval_min * 60.0
+        # Cap sleep by predicted accumulated phase uncertainty. Include the
+        # half-millisecond kernel period rounding bound; no 15 s assumption.
+        configured_sleep = args.validation_interval_min * 60.0
+        safe_sleep = ((args.period_tolerance_ms / 1000.0) * 0.5 * locked_period
+                      / max(0.0005, locked_period_uncertainty + 0.0005))
+        sleep_s = min(configured_sleep, max(locked_period, safe_sleep))
+        next_validation_mono = now_mono + sleep_s
         print(
             f"[PROBE] suspended after {source}; next validation in "
-            f"{args.validation_interval_min:.1f} min"
+            f"{sleep_s / 60.0:.1f} min"
         )
         log_simple(now_wall, "probe_sleep", source, probe_mode, locked_period)
 
@@ -1169,6 +1455,7 @@ def main() -> int:
             enter_learning(now_wall, now_mono, "validation-without-period")
             return
         reset_probe_session(states, current_targets)
+        common_tracker.clear()
         stop_probe_processes(procs, selector)
         start_probe_processes(
             current_targets,
@@ -1182,14 +1469,18 @@ def main() -> int:
             return
         probe_mode = "ACTIVE_VALIDATE"
         session_started_wall = now_wall
-        session_deadline_mono = now_mono + args.validation_cycles * locked_period
+        validation_cycles = max(args.validation_cycles,
+                                math.ceil(2.0 * args.validation_min_events
+                                          / max(0.2, locked_occupancy)))
+        session_deadline_mono = now_mono + validation_cycles * locked_period
+        session_valid_slots.clear()
         session_valid_events = 0
         phase_error_history.clear()
         phase_abs_error_history.clear()
         next_analysis = now_mono + min(args.analysis_every, 1.0)
         print(
             f"[PROBE] periodic validation started targets={','.join(current_targets)} "
-            f"duration={args.validation_cycles * locked_period:.1f}s"
+            f"duration={validation_cycles * locked_period:.1f}s"
         )
         log_simple(now_wall, "validation_start", "timer", probe_mode, locked_period)
 
@@ -1230,7 +1521,7 @@ def main() -> int:
             ):
                 start_validation(now_wall_pre, now_mono_pre)
 
-            events_ready = selector.select(timeout=0.25)
+            events_ready = selector.select(timeout=common_tracker.timeout(time.monotonic()))
             for key, _mask in events_ready:
                 target = key.data
                 line = key.fileobj.readline()
@@ -1288,6 +1579,7 @@ def main() -> int:
 
                 if candidate:
                     ev, dt, threshold = candidate
+                    common_tracker.add(target, ev, time.monotonic())
                     print(
                         f"[CANDIDATE] target={target} event={ev:.6f} "
                         f"gap={dt*1000:.1f}ms threshold={threshold*1000:.1f}ms"
@@ -1307,13 +1599,46 @@ def main() -> int:
             if active and probe_mode == "ACTIVE_SLEEP":
                 continue
 
+            # Publish consensus promptly; period fitting still runs on its
+            # configured analysis cadence. wall_time is detection/logging time;
+            # event_epoch stays the immutable estimated physical event time.
+            new_common = common_tracker.ready(now_wall, now_mono)
+            # Log each cross-target common event exactly once.  Participation
+            # statistics are learned only in LEARNING mode.
+            for event_time, support, supporters in new_common:
+                supporter_text = ",".join(supporters)
+
+                if not active:
+                    for target in targets:
+                        participated = 1 if target in supporters else 0
+                        states[target].recent_common_support.append(participated)
+                        if participated:
+                            states[target].common_support_count += 1
+
+                print(
+                    f"[COMMON] event={event_time:.6f} support={support} "
+                    f"targets={supporter_text} detected_at={now_wall:.6f} "
+                    f"delay_ms={(now_wall - event_time) * 1000.0:.1f}"
+                )
+                writer.writerow([
+                    now_wall, "common", supporter_text, f"{event_time:.9f}", "", "", support,
+                    "", "", "", "", state_label(active), "", "", "",
+                    f"{locked_period:.9f}" if locked_period is not None else "",
+                    "", "", "", probe_mode,
+                ])
+
             if now_mono < next_analysis:
                 # Session deadlines must still be enforced even between analyses.
                 if (
                     active
                     and probe_mode in ("ACTIVE_CONFIRM", "ACTIVE_VALIDATE")
                     and session_deadline_mono is not None
-                    and now_mono >= session_deadline_mono
+                    and (now_mono >= session_deadline_mono or
+                         (session_valid_events >= (args.active_confirm_min_events
+                                                   if probe_mode == "ACTIVE_CONFIRM"
+                                                   else args.validation_min_events)
+                          and session_started_wall is not None
+                          and now_wall - session_started_wall >= 2.0 * locked_period))
                 ):
                     needed = (args.active_confirm_min_events
                               if probe_mode == "ACTIVE_CONFIRM"
@@ -1335,42 +1660,8 @@ def main() -> int:
 
             next_analysis = now_mono + args.analysis_every
 
-            common = cluster_common_events(
-                states,
-                current_targets,
-                now=now_wall,
-                window_s=args.analysis_window,
-                tolerance_s=args.cross_target_ms / 1000.0,
-                min_targets=args.min_targets,
-            )
+            common = common_tracker.history(now_wall)
             common_times = [x[0] for x in common]
-
-            # Log each cross-target common event exactly once.  Participation
-            # statistics are learned only in LEARNING mode.
-            for event_time, support, supporters in common:
-                event_key = int(round(event_time * 1000.0))
-                if event_key in logged_common_events:
-                    continue
-                logged_common_events.add(event_key)
-                supporter_text = ",".join(supporters)
-
-                if not active:
-                    for target in targets:
-                        participated = 1 if target in supporters else 0
-                        states[target].recent_common_support.append(participated)
-                        if participated:
-                            states[target].common_support_count += 1
-
-                print(
-                    f"[COMMON] event={event_time:.6f} support={support} "
-                    f"targets={supporter_text}"
-                )
-                writer.writerow([
-                    now_wall, "common", supporter_text, f"{event_time:.9f}", "", "", support,
-                    "", "", "", "", state_label(active), "", "", "",
-                    f"{locked_period:.9f}" if locked_period is not None else "",
-                    "", "", "", probe_mode,
-                ])
 
             fit: Optional[PeriodFit] = None
             if len(common_times) >= args.min_events:
@@ -1402,6 +1693,7 @@ def main() -> int:
             # Initial discovery criteria and ACTIVE maintenance criteria are intentionally separate.
             learning_fit_good = bool(
                 fit
+                and fit.inliers >= args.min_events
                 and fit.score >= args.min_score
                 and fit.fit_ratio >= args.min_fit_ratio
                 and fit.p95_residual_s <= args.period_tolerance_ms / 1000.0
@@ -1411,8 +1703,18 @@ def main() -> int:
                 and fit.fit_ratio >= args.min_fit_ratio
                 and fit.p95_residual_s <= args.period_tolerance_ms / 1000.0
             )
-            if not active and learning_fit_good and fit is not None:
-                recent_good_period_fits.append(fit.period_s)
+            if not active:
+                if learning_fit_good and fit is not None:
+                    # Repeated fits are a stability check on the learning data,
+                    # not independent samples. Future-cycle confirmation supplies
+                    # independent evidence before the kernel is enabled.
+                    if (recent_good_period_fits and
+                        abs(fit.period_s - median(list(recent_good_period_fits))) >
+                            args.period_relearn_threshold_ms / 1000.0):
+                        recent_good_period_fits.clear()
+                    recent_good_period_fits.append(fit.period_s)
+                else:
+                    recent_good_period_fits.clear()
 
             learned_long_enough = (now_wall - learning_started_wall) >= args.learn_seconds
             reactivation_allowed = True
@@ -1435,22 +1737,27 @@ def main() -> int:
 
             if good_fit and fit is not None:
                 tolerance_s = args.period_tolerance_ms / 1000.0
-                candidate_locked_period = statistics.median(list(recent_good_period_fits))
+                # The current joint fit uses the longest current baseline;
+                # repeated historical fits only demonstrate stability. Quantize
+                # here so software prediction and the kernel use the same T.
+                candidate_locked_period = max(0.001, round(fit.period_s * 1000.0) / 1000.0)
                 lattice_anchor = choose_initial_anchor(
                     common_times, candidate_locked_period, tolerance_s
                 )
                 anchor = None
                 if lattice_anchor is not None:
-                    anchor = newest_phase_consistent_event(
-                        common_times, lattice_anchor, candidate_locked_period, tolerance_s
-                    )
+                    anchor = lattice_anchor
 
                 if anchor is not None:
                     active = True
                     probe_mode = "ACTIVE_CONFIRM"
                     locked_period = candidate_locked_period
                     phase_anchor = anchor
-                    last_valid_event = anchor
+                    last_valid_event = newest_phase_consistent_event(
+                        common_times, anchor, candidate_locked_period, tolerance_s
+                    )
+                    locked_period_uncertainty = fit.period_uncertainty_s
+                    locked_occupancy = fit.occupancy
                     active_since = now_wall
                     last_kernel_resync_time = now_wall
                     period_mismatch_count = 0
@@ -1510,23 +1817,24 @@ def main() -> int:
                         + ", ".join(current_targets)
                     )
 
-                    if args.manage_enable:
-                        last_programmed = program_redhat(
-                            locked_period, phase_anchor, initial_guard_ms, args.dry_run
-                        )
-
+                    # last_programmed remains None until independent confirmation.
+                    last_programmed = None
                     session_started_wall = now_wall
-                    session_deadline_mono = now_mono + args.active_confirm_cycles * locked_period
+                    confirm_cycles = max(args.active_confirm_cycles,
+                                         math.ceil(3.0 * args.active_confirm_min_events
+                                                   / max(0.2, locked_occupancy)))
+                    session_deadline_mono = now_mono + confirm_cycles * locked_period
+                    session_valid_slots.clear()
                     session_valid_events = 0
                     next_validation_mono = None
 
                     print(
-                        f"[STATE] ACTIVE locked_period={locked_period:.6f}s "
+                        f"[STATE] ACTIVE_CONFIRM locked_period={locked_period:.6f}s "
                         f"observed_period={fit.period_s:.6f}s anchor={phase_anchor:.6f} "
-                        f"confirm_for={args.active_confirm_cycles:.1f} cycles"
+                        f"confirm_for={confirm_cycles:.1f} cycles (kernel pending confirmation)"
                     )
                     writer.writerow([
-                        now_wall, "activate", "", f"{anchor:.9f}", "", "", "",
+                        now_wall, "lock", "", f"{anchor:.9f}", "", "", "",
                         f"{locked_period:.9f}", f"{fit.score:.6f}", f"{fit.fit_ratio:.6f}",
                         f"{fit.p95_residual_s*1000:.3f}", "ACTIVE",
                         last_programmed[0] if last_programmed else "",
@@ -1560,6 +1868,7 @@ def main() -> int:
                     if phase_residual(e, phase_anchor, locked_period)
                     <= args.period_tolerance_ms / 1000.0
                     and (last_valid_event is None or e > last_valid_event + 1e-6)
+                    and (session_started_wall is None or e > session_started_wall)
                 ]
 
                 if valid:
@@ -1571,7 +1880,11 @@ def main() -> int:
                     phase_error_history.append(phase_error_s)
                     phase_abs_error_history.append(abs(phase_error_ms))
                     last_valid_event = newest
-                    session_valid_events += 1
+                    # Count different predicted cycles, not repeated peaks in
+                    # one window or the number of analysis passes.
+                    session_valid_slots.update(int(round((e - phase_anchor) / locked_period))
+                                               for e in valid)
+                    session_valid_events = len(session_valid_slots)
 
                     min_resync_interval_s = args.phase_resync_min_cycles * locked_period
                     cooldown_elapsed = (
@@ -1602,7 +1915,7 @@ def main() -> int:
                     if consensus_crossed and cooldown_elapsed:
                         alpha = min(1.0, max(0.0, args.phase_resync_alpha))
                         corrected_anchor = phase_anchor + consensus_error_s * alpha
-                        if args.manage_enable:
+                        if args.manage_enable and last_programmed is not None:
                             new_offset = program_redhat_phase_only(
                                 locked_period, corrected_anchor, args.dry_run
                             )
@@ -1636,7 +1949,7 @@ def main() -> int:
                                 f"[GUARD] p95={percentile(list(phase_abs_error_history), 95):.1f}ms "
                                 f"new_guard={desired_guard_ms}ms"
                             )
-                            if args.manage_enable:
+                            if args.manage_enable and last_programmed is not None:
                                 sysctl_write(
                                     "net.ipv4.tcp_leo_dynamic_prediction_guard_ms",
                                     desired_guard_ms,
@@ -1663,7 +1976,12 @@ def main() -> int:
                 if (
                     probe_mode in ("ACTIVE_CONFIRM", "ACTIVE_VALIDATE")
                     and session_deadline_mono is not None
-                    and now_mono >= session_deadline_mono
+                    and (now_mono >= session_deadline_mono or
+                         (session_valid_events >= (args.active_confirm_min_events
+                                                   if probe_mode == "ACTIVE_CONFIRM"
+                                                   else args.validation_min_events)
+                          and session_started_wall is not None
+                          and now_wall - session_started_wall >= 2.0 * locked_period))
                 ):
                     needed = (args.active_confirm_min_events
                               if probe_mode == "ACTIVE_CONFIRM"

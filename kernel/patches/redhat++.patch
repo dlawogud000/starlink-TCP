@@ -1,0 +1,3869 @@
+diff --git a/include/linux/tcp.h b/include/linux/tcp.h
+index a1c47a6d69b0efd7e62765fbd873c848da22aaec..9db565f7768d2b31979dfd676e208260ec053aa3 100644
+--- a/include/linux/tcp.h
++++ b/include/linux/tcp.h
+@@ -20,6 +20,7 @@
+ #include <net/inet_connection_sock.h>
+ #include <net/inet_timewait_sock.h>
+ #include <uapi/linux/tcp.h>
++#include <net/tcp_redhat.h>
+ 
+ static inline struct tcphdr *tcp_hdr(const struct sk_buff *skb)
+ {
+@@ -342,6 +343,9 @@ struct tcp_sock {
+ 	__cacheline_group_end(tcp_sock_write_rx);
+ 	/* End of Hot Path */
+ 
++	struct tcp_leo_dynamic_state leo_state;
++	u8 leo_post_ho_quickack;
++
+ /*
+  *	RFC793 variables by their proper names. This means you can
+  *	read the code and the spec side by side (and laugh ...)
+diff --git a/include/net/netns/ipv4.h b/include/net/netns/ipv4.h
+index c356c458b3409f966c3c2a1feddc0fa26b5f7088..dd77eb6fbca6d7d3efe6b3948afdade2791766d2 100644
+--- a/include/net/netns/ipv4.h
++++ b/include/net/netns/ipv4.h
+@@ -258,5 +258,46 @@ struct netns_ipv4 {
+ 
+ 	atomic_t	rt_genid;
+ 	siphash_key_t	ip_id_key;
++
++	// LEO rwnd control
++	u32 sysctl_tcp_leo_rwnd_enable;
++	u32 sysctl_tcp_leo_rwnd_period_ms;
++	u32 sysctl_tcp_leo_rwnd_offset_ms;
++	u32 sysctl_tcp_leo_rwnd_pre_ms;
++	u32 sysctl_tcp_leo_rwnd_outage_ms;
++	u32 sysctl_tcp_leo_rwnd_min_segs;
++	u32 sysctl_tcp_leo_rwnd_debug;
++	u32 sysctl_tcp_leo_rwnd_recovery_ms;
++	u32 sysctl_tcp_leo_rwnd_fast_recovery;
++
++	int sysctl_tcp_leo_dynamic_enable;
++	int sysctl_tcp_leo_dynamic_sample_ms;
++	int sysctl_tcp_leo_dynamic_freeze_guard_ms;
++
++	int sysctl_tcp_leo_dynamic_pre_min_ms;
++	int sysctl_tcp_leo_dynamic_pre_max_ms;
++
++	int sysctl_tcp_leo_dynamic_outage_min_ms;
++	int sysctl_tcp_leo_dynamic_outage_max_ms;
++	int sysctl_tcp_leo_dynamic_outage_guard_ms;
++
++	int sysctl_tcp_leo_dynamic_drain_min_ms;
++	int sysctl_tcp_leo_dynamic_drain_max_ms;
++
++	int sysctl_tcp_leo_dynamic_fallback_rtt_ms;
++	int sysctl_tcp_leo_dynamic_fallback_rate_mbps;
++	int sysctl_tcp_leo_dynamic_ewma_shift;
++
++	u32 sysctl_tcp_leo_dynamic_allow_ports[4];
++
++	int sysctl_tcp_leo_dynamic_prediction_guard_ms;
++	int sysctl_tcp_leo_dynamic_pred_guard_to_outage;
++
++	int sysctl_tcp_leo_dynamic_recovery_enable;
++	int sysctl_tcp_leo_dynamic_recovery_min_ms;
++	int sysctl_tcp_leo_dynamic_recovery_max_ms;
++
++	int sysctl_tcp_leo_dynamic_bdp_factor;
++	int sysctl_tcp_leo_dynamic_quickack_pkts;
+ };
+ #endif
+diff --git a/include/net/tcp.h b/include/net/tcp.h
+index f6eba9652d010fbc8482bfd3c99377d631686324..07a8b8f86da15636b79bb1f4f8e0c8c5c126ac46 100644
+--- a/include/net/tcp.h
++++ b/include/net/tcp.h
+@@ -18,6 +18,7 @@
+ 
+ #include <linux/list.h>
+ #include <linux/tcp.h>
++#include <net/tcp_redhat_zero.h>
+ #include <linux/bug.h>
+ #include <linux/slab.h>
+ #include <linux/cache.h>
+@@ -652,6 +653,7 @@ static inline void tcp_clear_xmit_timers(struct sock *sk)
+ 		__sock_put(sk);
+ 
+ 	inet_csk_clear_xmit_timers(sk);
++	tcp_leo_zero_timer_stop(sk);
+ }
+ 
+ unsigned int tcp_sync_mss(struct sock *sk, u32 pmtu);
+diff --git a/include/net/tcp_redhat.h b/include/net/tcp_redhat.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..caaac32658743ca13ba927dcea6ffe9c5698b5f7
+--- /dev/null
++++ b/include/net/tcp_redhat.h
+@@ -0,0 +1,86 @@
++#ifndef _NET_TCP_REDHAT_H
++#define _NET_TCP_REDHAT_H
++
++#include <linux/types.h>
++#include <net/tcp_redhat_feedback.h>
++#include <net/tcp_redhat_zero.h>
++
++struct sock;
++
++enum tcp_leo_phase {
++	TCP_LEO_NORMAL = 0,
++	TCP_LEO_PRE_HANDOVER,
++	TCP_LEO_DRAIN,
++	TCP_LEO_OUTAGE,
++	TCP_LEO_RECOVERY,
++};
++
++/*
++ * Per-socket state. This structure is embedded in struct tcp_sock.
++ * All time values use microseconds unless the field name ends with _ms.
++ */
++struct tcp_leo_dynamic_state {
++	/* Measurement state */
++	u64 last_sample_us;
++	u64 last_bytes_received;
++	u64 recv_rate_Bps_ewma;
++	u32 rtt_us;
++	u32 rtt_baseline_us;
++	u32 normal_rwnd_ewma;
++
++
++	/* Parameters frozen for one predicted handover */
++	u64 frozen_period_id;
++	u32 frozen_rtt_us;
++	u32 frozen_bdp_rtt_us;
++	u32 frozen_rtt_half_us;
++	u64 frozen_recv_rate_Bps;
++	u32 frozen_start_rwnd;
++	u32 frozen_min_rwnd;
++	u32 frozen_pre_us;
++	u32 frozen_outage_us;
++	u32 frozen_drain_us;
++	/* Initial BDP ramp (enable-dependent), then shared NORMAL restoration. */
++	u32 frozen_bdp_recovery_us;
++	u32 frozen_normal_restore_us;
++	u32 frozen_recovery_us;
++	u32 frozen_resume_timeout_us;
++	u32 frozen_prediction_guard_us;
++
++
++	u32 frozen_pre_start_wnd;
++	u32 frozen_pre_start_rcv_nxt;
++	u8 pre_started;
++	/* OUTAGE-release latch, also used when recovery is disabled. */
++	u8 recovery_started;
++	u8 post_handover_data_seen;
++	u64 recovery_start_real_us;
++	u64 recovery_start_mono_us;
++	u32 recovery_start_wnd;
++	u32 recovery_end_wnd;
++	u32 pre_handover_rcv_nxt;
++	u64 quickack_armed_period_id;
++
++	/* Debug/current state */
++	u8 initialized;
++	u8 frozen;
++	u8 current_phase;
++
++	struct tcp_leo_feedback_state feedback;
++	/* Timer tail: preserved by controller measurement resets. */
++	struct tcp_leo_zero_state zero;
++};
++
++/* Accepted payload, before queue insertion; end_seq excludes FIN. */
++void tcp_leo_dynamic_note_rx_data(struct sock *sk, u32 seq, u32 end_seq);
++
++void tcp_leo_dynamic_init(struct sock *sk);
++bool tcp_leo_dynamic_active(const struct sock *sk);
++
++/*
++ * Called before selecting the advertised receive window.
++ * normal_win is the window that ordinary TCP would advertise.
++ */
++u32 tcp_leo_dynamic_target(struct sock *sk, u32 normal_win);
++
++#endif /* _TCP_LEO_DYNAMIC_H */
+\ No newline at end of file
+diff --git a/include/net/tcp_redhat_feedback.h b/include/net/tcp_redhat_feedback.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdea0134b0825823f56072c82b7afeacc0096d41
+--- /dev/null
++++ b/include/net/tcp_redhat_feedback.h
+@@ -0,0 +1,74 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _NET_TCP_REDHAT_FEEDBACK_H
++#define _NET_TCP_REDHAT_FEEDBACK_H
++#ifndef REDHAT_FB_TEST
++#include <linux/types.h>
++#endif
++
++#define LEO_FB_VERSION 2
++#define LEO_FB_BIN_US 50000ULL
++#define LEO_FB_BASELINE_US 500000ULL
++#define LEO_FB_BASELINE_MAX_AGE_US 2000000ULL
++#define LEO_FB_GAIN_BASE 1000U
++#define LEO_FB_BDP_MIN 10U
++#define LEO_FB_BDP_MAX 100U
++#define LEO_FB_RAMP_MIN 250U
++#define LEO_FB_RAMP_MAX 2000U
++#define LEO_FB_GAP_WEIGHT 250U
++
++#define LEO_FB_BAD_BASELINE 1U
++#define LEO_FB_BAD_PRE_END 2U
++#define LEO_FB_BAD_CLOCK 4U
++#define LEO_FB_BAD_BUFFER 8U
++#define LEO_FB_BAD_TIMEOUT 16U
++#define LEO_FB_BAD_SEQUENCE 32U
++#define LEO_FB_BAD_OVERLAP 64U
++#define LEO_FB_BAD_NO_RELEASE 128U
++
++enum leo_fb_action {
++	LEO_FB_COLLECT, LEO_FB_OBSERVE, LEO_FB_SKIP,
++	LEO_FB_TRIAL, LEO_FB_ACCEPT, LEO_FB_REJECT,
++	LEO_FB_DRIFT, LEO_FB_ABORT, LEO_FB_BOUND
++};
++
++struct leo_fb_config {
++	u32 mode, block_events, post_ms, step_pct, min_gain_pct;
++	u32 recovery_enable, initial_bdp_factor, reserved;
++	u64 signature;
++};
++
++struct leo_fb_block {
++	u64 score, gap, ref_rate;
++	u32 count, pre_bad, m1_used;
++};
++
++struct leo_fb_event {
++	u64 id, h_real_us, h_us, end_us, start_us, last_us;
++	u64 bin_start_us, bin_end_us, bin_bytes, ref_rate;
++	u64 pre_deficit_us, post_deficit_us, gap_us;
++	u64 pre_bytes, post_bytes, post_zero_us;
++	u64 pre_boundary_us, pre_late_us, release_post_us;
++	u64 finish_late_us;
++	u32 last_seq, flags, floor, start_window;
++	u32 pre_remaining, last_pre_wire, pre_excess, pre_seen;
++	u32 used_value[3], used_pre_us, used_m1_us, used_m2_us;
++	u32 active, last_ofo, pre_checked, released, timed_out;
++};
++
++/* Embedded in tcp_leo_dynamic_state; no cross-socket mutable policy. */
++struct tcp_leo_feedback_state {
++	struct leo_fb_config cfg;
++	struct leo_fb_event event;
++	struct leo_fb_block block, baseline;
++	/* value[0]: BDP percent; value[1..2]: recovery permille. */
++	u32 value[3], trial_old, trial_coord, trial_active, invalid_trial;
++	u32 cursor, direction_mask, initialized, decision_reason;
++	u32 frozen_value[3], snapshot_valid;
++	u64 normal_start_us, normal_last_good_us, normal_rate;
++	u32 normal_start_seq, normal_running;
++};
++
++struct sock;
++void tcp_leo_feedback_rx(struct sock *sk);
++void tcp_leo_feedback_window(struct sock *sk, u32 advertised_win);
++#endif
+diff --git a/include/net/tcp_redhat_zero.h b/include/net/tcp_redhat_zero.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6da33e9fb7732b1f497905fa4331b3335da34fa7
+--- /dev/null
++++ b/include/net/tcp_redhat_zero.h
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _NET_TCP_REDHAT_ZERO_H
++#define _NET_TCP_REDHAT_ZERO_H
++#include <linux/types.h>
++#include <linux/timer.h>
++
++struct sock;
++
++/* Event-local only. Never learn a policy from a previous handover. */
++struct leo_zero_trial {
++	u64 entry_us, probe_us, last_us, penalty_us, progress_us;
++	u64 sample_us, rate_Bps;
++	u32 sample_seq;
++	u32 flags, rtt, mss, entry_seq, probe_seq, probe_bytes;
++	u32 last_seq, costs, near_seq;
++	bool probing, confirmed, near_active, fast;
++};
++
++/* Must be the LAST member of tcp_leo_dynamic_state.  Controller measurement
++ * resets preserve this timer, which is initialized along with TCP's timers.
++ */
++struct tcp_leo_zero_state {
++	struct timer_list timer;
++	struct sock *sk;
++	struct leo_zero_trial trial;
++	u64 h_real_us, h_mono_us, pre_mono_us, outage_mono_us;
++	u64 reopen_mono_us, recovery_start_us, finish_us, retry_end_us;
++	u64 first_zero_us, first_open_us;
++	u32 period_ms, offset_ms, reopen_ms;
++	u32 bdp_wnd, bootstrap_wnd, start_wnd, first_us, second_us;
++	u32 start_credit, h_credit, outage_credit;
++	u32 ready, stopped, planned, started, released, finished;
++	u32 zero_seen, h_logged, outage_logged, resume_seen;
++	u32 last_wire, pre_fail, recovery_enable, normal_limit, wire_open_logged;
++};
++
++void tcp_leo_zero_timer_init(struct sock *sk);
++void tcp_leo_zero_timer_stop(struct sock *sk);
++void tcp_leo_zero_window(struct sock *sk, u32 window);
++#endif
+diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile
+index ec36d2ec059e800ec840e61a9e480e17c4c585ba..2dba09799413d92de4fcc45c5d212099272ceb46 100644
+--- a/net/ipv4/Makefile
++++ b/net/ipv4/Makefile
+@@ -14,7 +14,7 @@ obj-y     := route.o inetpeer.o protocol.o \
+ 	     udp_offload.o arp.o icmp.o devinet.o af_inet.o igmp.o \
+ 	     fib_frontend.o fib_semantics.o fib_trie.o fib_notifier.o \
+ 	     inet_fragment.o ping.o ip_tunnel_core.o gre_offload.o \
+-	     metrics.o netlink.o nexthop.o udp_tunnel_stub.o
++	     metrics.o netlink.o nexthop.o udp_tunnel_stub.o tcp_redhat.o
+ 
+ obj-$(CONFIG_NET_IP_TUNNEL) += ip_tunnel.o
+ obj-$(CONFIG_SYSCTL) += sysctl_net_ipv4.o
+diff --git a/net/ipv4/sysctl_net_ipv4.c b/net/ipv4/sysctl_net_ipv4.c
+index 7e4f16a7dcc17c02b13445ab8ecf44c3d88993ba..cf6de8a4b6e4b8b38aeff1c6fb6dec0fffa6666a 100644
+--- a/net/ipv4/sysctl_net_ipv4.c
++++ b/net/ipv4/sysctl_net_ipv4.c
+@@ -45,6 +45,7 @@ static unsigned int tcp_child_ehash_entries_max = 16 * 1024 * 1024;
+ static unsigned int udp_child_hash_entries_max = UDP_HTABLE_SIZE_MAX;
+ static int tcp_plb_max_rounds = 31;
+ static int tcp_plb_max_cong_thresh = 256;
++static unsigned int tcp_leo_port_max = 65535;
+ 
+ /* obsolete */
+ static int sysctl_tcp_low_latency __read_mostly;
+@@ -1502,6 +1503,276 @@ static struct ctl_table ipv4_net_table[] = {
+ 		.proc_handler	= proc_dou8vec_minmax,
+ 		.extra1		= SYSCTL_ONE,
+ 	},
++	{
++		.procname	= "tcp_leo_rwnd_enable",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_rwnd_enable,
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_rwnd_period_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_rwnd_period_ms,
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_rwnd_offset_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_rwnd_offset_ms,
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec,
++	},
++	{
++		.procname	= "tcp_leo_rwnd_pre_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_rwnd_pre_ms,
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec,
++	},
++	{
++		.procname	= "tcp_leo_rwnd_outage_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_rwnd_outage_ms,
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec,
++	},
++	{
++		.procname	= "tcp_leo_rwnd_min_segs",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_rwnd_min_segs,
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_rwnd_debug",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_rwnd_debug,
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_rwnd_recovery_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_rwnd_recovery_ms,
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_rwnd_fast_recovery",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_rwnd_fast_recovery,
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_enable",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_enable,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_sample_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_sample_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_freeze_guard_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_freeze_guard_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_pre_min_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_pre_min_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_pre_max_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_pre_max_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_outage_min_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_outage_min_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_outage_max_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_outage_max_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_outage_guard_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_outage_guard_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_drain_min_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_drain_min_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
++		{
++		.procname	= "tcp_leo_dynamic_drain_max_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_drain_max_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_fallback_rtt_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_fallback_rtt_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_fallback_rate_mbps",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_fallback_rate_mbps,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_ewma_shift",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_ewma_shift,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_allow_port1",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_allow_ports[0],
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2 = &tcp_leo_port_max,
++	},
++		{
++		.procname	= "tcp_leo_dynamic_allow_port2",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_allow_ports[1],
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2 = &tcp_leo_port_max,
++	},
++		{
++		.procname	= "tcp_leo_dynamic_allow_port3",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_allow_ports[2],
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2 = &tcp_leo_port_max,
++	},
++		{
++		.procname	= "tcp_leo_dynamic_allow_port4",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_allow_ports[3],
++		.maxlen		= sizeof(u32),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2 = &tcp_leo_port_max,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_prediction_guard_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_prediction_guard_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_pred_guard_to_outage",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_pred_guard_to_outage,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_recovery_enable",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_recovery_enable,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_recovery_min_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_recovery_min_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
++		{
++		.procname	= "tcp_leo_dynamic_recovery_max_ms",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_recovery_max_ms,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_bdp_factor",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_bdp_factor,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
++	{
++		.procname	= "tcp_leo_dynamic_quickack_pkts",
++		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_quickack_pkts,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
+ 	{ }
+ };
+ 
+diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
+index df7b13f0e5e0d01a9a5603ff84ab0bbfa261752b..0a1bb9103ad1afcdb91adccb2a3c5a2c900cefc8 100644
+--- a/net/ipv4/tcp_input.c
++++ b/net/ipv4/tcp_input.c
+@@ -72,6 +72,7 @@
+ #include <linux/prefetch.h>
+ #include <net/dst.h>
+ #include <net/tcp.h>
++#include <net/tcp_redhat.h>
+ #include <net/inet_common.h>
+ #include <linux/ipsec.h>
+ #include <asm/unaligned.h>
+@@ -325,6 +326,40 @@ static bool tcp_in_quickack_mode(struct sock *sk)
+ 		(icsk->icsk_ack.quick && !inet_csk_in_pingpong_mode(sk));
+ }
+ 
++static void tcp_leo_post_handover_quickack(struct sock *sk)
++{
++    struct tcp_sock *tp = tcp_sk(sk);
++    struct net *net = sock_net(sk);
++    int n;
++
++    if (!tp->leo_post_ho_quickack)
++        return;
++
++    if (!READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_enable)) {
++        tp->leo_post_ho_quickack = 0;
++        return;
++    }
++
++    n = READ_ONCE(
++        net->ipv4.sysctl_tcp_leo_dynamic_quickack_pkts);
++
++    if (n <= 0) {
++        tp->leo_post_ho_quickack = 0;
++        return;
++    }
++
++    tcp_enter_quickack_mode(sk, n);
++
++    tp->leo_post_ho_quickack = 0;
++
++    if (READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_debug)) {
++        pr_info_ratelimited(
++            "LEO quickack: port=%u quickacks=%d\n",
++            ntohs(inet_sk(sk)->inet_sport),
++            n);
++    }
++}
++
+ static void tcp_ecn_queue_cwr(struct tcp_sock *tp)
+ {
+ 	if (tp->ecn_flags & TCP_ECN_OK)
+@@ -4939,6 +4974,12 @@ static void tcp_data_queue_ofo(struct sock *sk, struct sk_buff *skb)
+ 		return;
+ 	}
+ 
++	/* Validate novelty against the existing OFO tree, before insertion. */
++	if (skb->len)
++		tcp_leo_dynamic_note_rx_data(sk, TCP_SKB_CB(skb)->seq,
++			TCP_SKB_CB(skb)->end_seq -
++			!!(TCP_SKB_CB(skb)->tcp_flags & TCPHDR_FIN));
++
+ 	/* Disable header prediction. */
+ 	tp->pred_flags = 0;
+ 	inet_csk_schedule_ack(sk);
+@@ -5196,6 +5237,10 @@ queue_and_out:
+ 			sk_forced_mem_schedule(sk, skb->truesize);
+ 		}
+ 
++		if (skb->len)
++			tcp_leo_dynamic_note_rx_data(sk, TCP_SKB_CB(skb)->seq,
++				TCP_SKB_CB(skb)->end_seq -
++				!!(TCP_SKB_CB(skb)->tcp_flags & TCPHDR_FIN));
+ 		eaten = tcp_queue_rcv(sk, skb, &fragstolen);
+ 		if (skb->len)
+ 			tcp_event_data_recv(sk, skb);
+@@ -6116,6 +6161,10 @@ void tcp_rcv_established(struct sock *sk, struct sk_buff *skb)
+ 			/* Bulk data transfer: receiver */
+ 			skb_dst_drop(skb);
+ 			__skb_pull(skb, tcp_header_len);
++			if (skb->len)
++				tcp_leo_dynamic_note_rx_data(sk, TCP_SKB_CB(skb)->seq,
++					TCP_SKB_CB(skb)->end_seq -
++					!!(TCP_SKB_CB(skb)->tcp_flags & TCPHDR_FIN));
+ 			eaten = tcp_queue_rcv(sk, skb, &fragstolen);
+ 
+ 			tcp_event_data_recv(sk, skb);
+@@ -6132,6 +6181,8 @@ void tcp_rcv_established(struct sock *sk, struct sk_buff *skb)
+ 
+ 			__tcp_ack_snd_check(sk, 0);
+ no_ack:
++			/* Sample after receive/OFO queue changes, even without an ACK. */
++			tcp_leo_feedback_rx(sk);
+ 			if (eaten)
+ 				kfree_skb_partial(skb, fragstolen);
+ 			tcp_data_ready(sk);
+@@ -6168,8 +6219,13 @@ step5:
+ 
+ 	/* step 7: process the segment text */
+ 	tcp_data_queue(sk, skb);
++	/* Sample after in-order advancement and OFO insertion/draining. */
++	tcp_leo_feedback_rx(sk);
+ 
+ 	tcp_data_snd_check(sk);
++
++	tcp_leo_post_handover_quickack(sk);
++
+ 	tcp_ack_snd_check(sk);
+ 	return;
+ 
+diff --git a/net/ipv4/tcp_ipv4.c b/net/ipv4/tcp_ipv4.c
+index 0c50c5a32b84a3b601510655ecaa39b46a8f0b34..c4b6c65cf3330f065b57e11dc5cff0fe28e72cdd 100644
+--- a/net/ipv4/tcp_ipv4.c
++++ b/net/ipv4/tcp_ipv4.c
+@@ -3487,10 +3487,54 @@ static int __net_init tcp_sk_init(struct net *net)
+ 		net->ipv4.tcp_congestion_control = &tcp_reno;
+ 
+ 	net->ipv4.sysctl_tcp_syn_linear_timeouts = 4;
+-	net->ipv4.sysctl_tcp_shrink_window = 0;
++	net->ipv4.sysctl_tcp_shrink_window = 1;
+ 
+ 	net->ipv4.sysctl_tcp_pingpong_thresh = 1;
+ 
++	// LEO rwnd control parameters
++	net->ipv4.sysctl_tcp_leo_rwnd_enable = 0;
++	net->ipv4.sysctl_tcp_leo_rwnd_period_ms = 15000;
++	net->ipv4.sysctl_tcp_leo_rwnd_offset_ms = 12000;
++	net->ipv4.sysctl_tcp_leo_rwnd_pre_ms = 150;
++	net->ipv4.sysctl_tcp_leo_rwnd_outage_ms = 100;
++	net->ipv4.sysctl_tcp_leo_rwnd_min_segs = 4;
++	net->ipv4.sysctl_tcp_leo_rwnd_debug = 1;
++	net->ipv4.sysctl_tcp_leo_rwnd_recovery_ms=0;
++	net->ipv4.sysctl_tcp_leo_rwnd_fast_recovery=1;
++
++	net->ipv4.sysctl_tcp_leo_dynamic_enable = 0;
++	net->ipv4.sysctl_tcp_leo_dynamic_sample_ms = 50;
++	net->ipv4.sysctl_tcp_leo_dynamic_freeze_guard_ms = 50;
++
++	net->ipv4.sysctl_tcp_leo_dynamic_pre_min_ms = 20;
++	net->ipv4.sysctl_tcp_leo_dynamic_pre_max_ms = 1000;
++
++	net->ipv4.sysctl_tcp_leo_dynamic_outage_min_ms = 20;
++	net->ipv4.sysctl_tcp_leo_dynamic_outage_max_ms = 80;
++	net->ipv4.sysctl_tcp_leo_dynamic_outage_guard_ms = 5;
++
++	net->ipv4.sysctl_tcp_leo_dynamic_drain_min_ms = 0;
++	net->ipv4.sysctl_tcp_leo_dynamic_drain_max_ms = 0;
++
++	net->ipv4.sysctl_tcp_leo_dynamic_fallback_rtt_ms = 70;
++	net->ipv4.sysctl_tcp_leo_dynamic_fallback_rate_mbps = 250;
++	net->ipv4.sysctl_tcp_leo_dynamic_ewma_shift = 3;
++
++	net->ipv4.sysctl_tcp_leo_dynamic_allow_ports[0] = 20075;
++	net->ipv4.sysctl_tcp_leo_dynamic_allow_ports[1] = 20076;
++	net->ipv4.sysctl_tcp_leo_dynamic_allow_ports[2] = 0;
++	net->ipv4.sysctl_tcp_leo_dynamic_allow_ports[3] = 0;
++
++	net->ipv4.sysctl_tcp_leo_dynamic_prediction_guard_ms = 30;
++	net->ipv4.sysctl_tcp_leo_dynamic_pred_guard_to_outage = 1;
++
++	net->ipv4.sysctl_tcp_leo_dynamic_recovery_min_ms = 20;
++	net->ipv4.sysctl_tcp_leo_dynamic_recovery_max_ms = 80;
++	net->ipv4.sysctl_tcp_leo_dynamic_recovery_enable = 1;
++
++	net->ipv4.sysctl_tcp_leo_dynamic_bdp_factor = 50;
++	net->ipv4.sysctl_tcp_leo_dynamic_quickack_pkts = 4;
++
+ 	return 0;
+ }
+ 
+diff --git a/net/ipv4/tcp_output.c b/net/ipv4/tcp_output.c
+index e3167ad965676facaacd8f82848c52cf966f97c3..8f0be30d3c2cf3342abb656819fa80c6e81ea6e3 100644
+--- a/net/ipv4/tcp_output.c
++++ b/net/ipv4/tcp_output.c
+@@ -47,6 +47,8 @@
+ 
+ #include <trace/events/tcp.h>
+ 
++#include <net/tcp_redhat.h>
++
+ /* Refresh clocks of a TCP socket,
+  * ensuring monotically increasing values.
+  */
+@@ -243,11 +245,211 @@ void tcp_select_initial_window(const struct sock *sk, int __space, __u32 mss,
+ 		*rcv_wscale = clamp_t(int, ilog2(space) - 15,
+ 				      0, TCP_MAX_WSCALE);
+ 	}
++	if (tcp_leo_dynamic_active(sk))
++		*rcv_wscale =
++			min_t(__u8, *rcv_wscale, 8);
+ 	/* Set the clamp no higher than max representable value */
+ 	(*window_clamp) = min_t(__u32, U16_MAX << (*rcv_wscale), *window_clamp);
+ }
+ EXPORT_SYMBOL(tcp_select_initial_window);
+ 
++
++// LEO rwnd control
++static u32 tcp_leo_rwnd_min_window(const struct sock *sk)
++{
++	struct net *net = sock_net(sk);
++	const struct tcp_sock *tp = tcp_sk(sk);
++	const struct inet_connection_sock *icsk = inet_csk(sk);
++	u32 min_segs = READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_min_segs);
++	u32 mss = icsk->icsk_ack.rcv_mss;
++
++	if (!min_segs)
++		min_segs = 1;
++
++	if (!mss)
++		mss = tp->advmss;
++	if (!mss)
++		mss = TCP_MSS_DEFAULT;
++
++	return min_segs * mss;
++}
++
++static u32 tcp_leo_rwnd_phase_ms(const struct sock *sk)
++{
++	struct net *net = sock_net(sk);
++	u32 period = READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_period_ms);
++	u32 offset = READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_offset_ms);
++	u64 now_ms;
++	u32 rem;
++
++	if (!period)
++		return 0;
++
++	now_ms = div_u64(ktime_get_real_ns(), NSEC_PER_MSEC);
++	rem = do_div(now_ms, period);
++
++	offset %= period;
++
++	if (rem >= offset)
++		return rem - offset;
++
++	return rem + period - offset;
++}
++
++static u32 tcp_leo_rwnd_target(struct sock *sk, u32 normal_win)
++{
++	struct net *net = sock_net(sk);
++	u32 period = READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_period_ms);
++	u32 pre = READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_pre_ms);
++	u32 outage = READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_outage_ms);
++	u32 recovery = READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_recovery_ms);
++	u32 fast_recovery = READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_fast_recovery);
++	u32 phase, min_win, pre_start, recovery_end;
++	u64 delta;
++
++	if (!READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_enable))
++		return normal_win;
++
++	if (!period)
++		return normal_win;
++
++	if (pre >= period)
++		pre = period - 1;
++
++	min_win = tcp_leo_rwnd_min_window(sk);
++	if (normal_win <= min_win)
++		return normal_win;
++
++	phase = tcp_leo_rwnd_phase_ms(sk);
++	pre_start = period - pre;
++	recovery_end = outage + recovery;
++	delta = normal_win - min_win;
++
++	/* PRE_HANDOVER: gradually reduce rwnd before handover */
++	if (pre && phase >= pre_start) {
++		u32 elapsed = phase - pre_start;
++
++		return normal_win - div_u64(delta * elapsed, pre);
++	}
++
++	/* OUTAGE: keep rwnd near minimum */
++	if (phase < outage)
++		return min_win;
++
++	/* RECOVERY: gradually restore rwnd */
++	if (recovery && phase < recovery_end) {
++		u32 elapsed = phase - outage;
++
++		if (fast_recovery)
++			return normal_win;
++
++		return min_win + div_u64(delta * elapsed, recovery);
++	}
++	return normal_win;
++}
++
++static u32 tcp_leo_rwnd_clamp(struct sock *sk, u32 cur_win, u32 new_win)
++{
++	struct net *net = sock_net(sk);
++	const struct tcp_sock *tp = tcp_sk(sk);
++	u32 target, drained, safe_win;
++
++	struct inet_sock *inet = inet_sk(sk);
++
++	if (!READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_enable))
++		return new_win;
++
++	target = tcp_leo_rwnd_target(sk, new_win);
++
++	if (target >= new_win)
++		return new_win;
++
++	/*
++	 * RFC9840-style safe shrink:
++	 * Do not reduce advertised rwnd faster than bytes newly received
++	 * since the previous receive-window update point.
++	 */
++	drained = tp->rcv_nxt - tp->rcv_wup;
++
++	if (target < cur_win) {
++		if (drained >= cur_win - target)
++			safe_win = target;
++		else
++			safe_win = cur_win - drained;
++
++		new_win = min(new_win, safe_win);
++	} else {
++		new_win = min(new_win, target);
++	}
++
++	if (READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_debug)) {
++		static DEFINE_RATELIMIT_STATE(_rs, HZ, 10);
++
++		if (__ratelimit(&_rs)) {
++			pr_info("leo_rwnd: phase=%u cur=%u target=%u new=%u drained=%u rcv_nxt=%u rcv_wup=%u\n",
++				tcp_leo_rwnd_phase_ms(sk), cur_win, target,
++				new_win, drained, tp->rcv_nxt, tp->rcv_wup);
++		}
++	}
++
++	return new_win;
++}
++
++static u32 tcp_leo_finalize_window(struct sock *sk,
++				   u32 cur_win,
++				   u32 desired_win)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct net *net = sock_net(sk);
++	u32 scale;
++	u32 max_win;
++	u64 aligned;
++
++	/*
++	 * cur_win = remaining credit below the previously
++	 * advertised right edge:
++	 *
++	 *   old_edge - rcv_nxt
++	 *
++	 * Therefore advertising less than cur_win would move
++	 * the right edge backwards.
++	 */
++	desired_win = max(desired_win, cur_win);
++
++	scale = 1U << tp->rx_opt.rcv_wscale;
++
++	if (!tp->rx_opt.rcv_wscale &&
++	    READ_ONCE(
++		    net->ipv4.sysctl_tcp_workaround_signed_windows))
++		max_win = MAX_TCP_WINDOW;
++	else
++		max_win =
++			(U16_MAX << tp->rx_opt.rcv_wscale);
++
++	desired_win = min(desired_win, max_win);
++
++	/*
++	 * The TCP header carries:
++	 *
++	 *     window = advertised_bytes >> rcv_wscale
++	 *
++	 * Round UP, not down.  Rounding down could move the
++	 * actual wire right edge backwards by up to scale - 1 bytes.
++	 *
++	 * Store a value that is exactly representable on the wire.
++	 */
++	if (desired_win) {
++		aligned = ALIGN(
++			(u64)desired_win,
++			(u64)scale);
++
++		desired_win =
++			(u32)min_t(u64, aligned, max_win);
++	}
++
++	return desired_win;
++}
++
+ /* Chose a new window to advertise, update state in tcp_sock for the
+  * socket, and return result with RFC1323 scaling applied.  The return
+  * value can be stuffed directly into th->window for an outgoing
+@@ -258,55 +460,153 @@ static u16 tcp_select_window(struct sock *sk)
+ 	struct tcp_sock *tp = tcp_sk(sk);
+ 	struct net *net = sock_net(sk);
+ 	u32 old_win = tp->rcv_wnd;
+-	u32 cur_win, new_win;
++	u32 cur_win;
++	u32 new_win;
++	bool leo_enabled;
++	bool leo_dynamic;
++	bool leo_legacy;
++
++	leo_enabled =
++		READ_ONCE(
++			net->ipv4.sysctl_tcp_leo_rwnd_enable);
++
++	leo_dynamic =
++		tcp_leo_dynamic_active(sk);
++
++	/*
++	 * Legacy controller is used only when RedHAT is enabled
++	 * but dynamic mode itself is disabled.
++	 *
++	 * If dynamic mode is enabled but this socket does not match
++	 * an allowed port, leave it as an ordinary Linux TCP socket.
++	 */
++	leo_legacy =
++		leo_enabled &&
++		!READ_ONCE(
++			net->ipv4.sysctl_tcp_leo_dynamic_enable);
+ 
+-	/* Make the window 0 if we failed to queue the data because we
+-	 * are out of memory. The window is temporary, so we don't store
+-	 * it on the socket.
++	/*
++	 * Preserve Linux emergency OOM behavior.
+ 	 */
+-	if (unlikely(inet_csk(sk)->icsk_ack.pending & ICSK_ACK_NOMEM))
++	if (unlikely(
++	    inet_csk(sk)->icsk_ack.pending &
++	    ICSK_ACK_NOMEM)) {
++
++		tp->pred_flags = 0;
++		tp->rcv_wnd = 0;
++		tp->rcv_wup = tp->rcv_nxt;
+ 		return 0;
++	}
+ 
++	/*
++	 * Remaining credit below the previously advertised
++	 * right edge.
++	 */
+ 	cur_win = tcp_receive_window(tp);
++
++	/*
++	 * Ordinary Linux window calculated from receive-buffer state.
++	 */
+ 	new_win = __tcp_select_window(sk);
+-	if (new_win < cur_win) {
+-		/* Danger Will Robinson!
+-		 * Don't update rcv_wup/rcv_wnd here or else
+-		 * we will not be able to advertise a zero
+-		 * window in time.  --DaveM
+-		 *
+-		 * Relax Will Robinson.
++
++	if (leo_dynamic) {
++
++		/*
++		 * New dynamic RedHAT policy:
++		 * PRE / EDGE-HOLD / RECOVERY.
+ 		 */
+-		if (!READ_ONCE(net->ipv4.sysctl_tcp_shrink_window) || !tp->rx_opt.rcv_wscale) {
+-			/* Never shrink the offered window */
++		new_win =
++			tcp_leo_dynamic_target(
++				sk, new_win);
++
++		/*
++		 * Protocol-level hard safety.
++		 */
++		new_win =
++			tcp_leo_finalize_window(
++				sk, cur_win, new_win);
++
++		/* Feedback sees the final, representable, shrink-safe window. */
++		tcp_leo_feedback_window(sk, new_win);
++		tcp_leo_zero_window(sk, new_win);
++
++	} else if (leo_legacy) {
++
++		/*
++		 * Old fixed RedHAT policy only.
++		 * Do not use tcp_leo_rwnd_clamp().
++		 */
++		new_win =
++			tcp_leo_rwnd_target(
++				sk, new_win);
++
++		new_win =
++			tcp_leo_finalize_window(
++				sk, cur_win, new_win);
++
++	} else if (new_win < cur_win) {
++
++		/*
++		 * Unmodified Linux behavior for sockets that are not
++		 * controlled by RedHAT.
++		 */
++		if (!READ_ONCE(
++			    net->ipv4.sysctl_tcp_shrink_window) ||
++		    !tp->rx_opt.rcv_wscale) {
++
+ 			if (new_win == 0)
+-				NET_INC_STATS(net, LINUX_MIB_TCPWANTZEROWINDOWADV);
+-			new_win = ALIGN(cur_win, 1 << tp->rx_opt.rcv_wscale);
++				NET_INC_STATS(
++					net,
++					LINUX_MIB_TCPWANTZEROWINDOWADV);
++
++			new_win =
++				ALIGN(
++					cur_win,
++					1 <<
++					tp->rx_opt.rcv_wscale);
+ 		}
+ 	}
+ 
++	/*
++	 * For RedHAT paths new_win is already scaling-aligned,
++	 * so this state now corresponds to what can actually
++	 * be represented on the wire.
++	 */
+ 	tp->rcv_wnd = new_win;
+ 	tp->rcv_wup = tp->rcv_nxt;
+ 
+-	/* Make sure we do not exceed the maximum possible
+-	 * scaled window.
++	/*
++	 * Maximum representable receive window.
+ 	 */
+ 	if (!tp->rx_opt.rcv_wscale &&
+-	    READ_ONCE(net->ipv4.sysctl_tcp_workaround_signed_windows))
+-		new_win = min(new_win, MAX_TCP_WINDOW);
++	    READ_ONCE(
++		    net->ipv4.sysctl_tcp_workaround_signed_windows))
++		new_win =
++			min(new_win, MAX_TCP_WINDOW);
+ 	else
+-		new_win = min(new_win, (65535U << tp->rx_opt.rcv_wscale));
+-
+-	/* RFC1323 scaling applied */
++		new_win =
++			min(
++				new_win,
++				(U16_MAX <<
++				 tp->rx_opt.rcv_wscale));
++
++	/*
++	 * Wire representation.
++	 */
+ 	new_win >>= tp->rx_opt.rcv_wscale;
+ 
+-	/* If we advertise zero window, disable fast path. */
+ 	if (new_win == 0) {
+ 		tp->pred_flags = 0;
++
+ 		if (old_win)
+-			NET_INC_STATS(net, LINUX_MIB_TCPTOZEROWINDOWADV);
++			NET_INC_STATS(
++				net,
++				LINUX_MIB_TCPTOZEROWINDOWADV);
++
+ 	} else if (old_win == 0) {
+-		NET_INC_STATS(net, LINUX_MIB_TCPFROMZEROWINDOWADV);
++		NET_INC_STATS(
++			net,
++			LINUX_MIB_TCPFROMZEROWINDOWADV);
+ 	}
+ 
+ 	return new_win;
+diff --git a/net/ipv4/tcp_redhat.c b/net/ipv4/tcp_redhat.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..d59ebf3a8f6f7e41e7e9804dc5e16e464281f21a
+--- /dev/null
++++ b/net/ipv4/tcp_redhat.c
+@@ -0,0 +1,1504 @@
++/* RedHAT fixed/feedback controller plus independent zero-credit experiment. */
++/*
++ * Ordinary fixed/feedback modes use the same post-H new-payload/timeout gate.
++ * The opt-in zero-credit path has its own independent H+delay timer gate.
++ * recovery_enable controls ONLY the initial remaining-window -> 1-BDP ramp.
++ * Both modes then reopen the ordinary TCP window over two frozen NORMAL RTTs.
++ * NORMAL itself has no RedHAT BDP cap. PRE/DRAIN/OUTAGE policy is unchanged.
++ */
++#include <linux/kernel.h>
++#include <linux/math64.h>
++#include <linux/timekeeping.h>
++#include <linux/tcp.h>
++
++#include <net/sock.h>
++#include <net/tcp.h>
++#include <net/tcp_redhat.h>
++
++#include <net/tcp_redhat_zero.h>
++
++static bool leo_zero_requested(struct sock *sk);
++static void leo_zero_exit_if_needed(struct sock *sk);
++static u32 leo_zero_target(struct sock *sk, u32 normal, u64 real, u64 mono);
++static void leo_zero_note_rx(struct sock *sk, u32 seq, u32 end_seq);
++
++#define LEO_USEC_PER_MSEC 1000ULL
++#define LEO_USEC_PER_SEC  1000000ULL
++
++static u64 leo_now_real_us(void)
++{
++	return div_u64(ktime_get_real_ns(), NSEC_PER_USEC);
++}
++
++static u64 leo_now_mono_us(void)
++{
++	return div_u64(ktime_get_ns(), NSEC_PER_USEC);
++}
++
++static u32 leo_ewma_u32(u32 old, u32 sample, u32 shift)
++{
++	if (!old)
++		return sample;
++
++	shift = clamp_t(u32, shift, 1, 8);
++	return old - (old >> shift) + (sample >> shift);
++}
++
++static u64 leo_ewma_u64(u64 old, u64 sample, u32 shift)
++{
++	if (!old)
++		return sample;
++
++	shift = clamp_t(u32, shift, 1, 8);
++	return old - (old >> shift) + (sample >> shift);
++}
++
++static bool tcp_leo_port_matches(const struct sock *sk)
++{
++	const struct inet_sock *inet = inet_sk(sk);
++	const struct net *net = sock_net(sk);
++	u16 sport;
++	u16 dport;
++	int i;
++
++	sport = ntohs(READ_ONCE(inet->inet_sport));
++	dport = ntohs(READ_ONCE(inet->inet_dport));
++
++	for (i = 0; i < 4; i++) {
++		u32 port;
++
++		port = READ_ONCE(
++			net->ipv4.sysctl_tcp_leo_dynamic_allow_ports[i]);
++
++		/* 0 means unused slot. */
++		if (!port)
++			continue;
++
++		if (sport == port || dport == port)
++			return true;
++	}
++
++	return false;
++}
++
++/*
++ * The existing periodic model should use the same clock base as the old code.
++ * Replace this helper with the exact time source currently used by
++ * tcp_leo_rwnd_phase_ms().
++ */
++static u64 leo_period_position_us(struct net *net, u64 now_us)
++{
++	u64 period_us;
++	u64 offset_us;
++
++	period_us = (u64)READ_ONCE(
++		net->ipv4.sysctl_tcp_leo_rwnd_period_ms) *
++		LEO_USEC_PER_MSEC;
++	offset_us = (u64)READ_ONCE(
++		net->ipv4.sysctl_tcp_leo_rwnd_offset_ms) *
++		LEO_USEC_PER_MSEC;
++
++	if (!period_us)
++		return 0;
++
++	return (now_us + period_us - (offset_us % period_us)) % period_us;
++}
++
++static u64 leo_period_id(struct net *net, u64 now_us)
++{
++	u64 period_us;
++	u64 offset_us;
++
++	period_us = (u64)READ_ONCE(
++		net->ipv4.sysctl_tcp_leo_rwnd_period_ms) *
++		LEO_USEC_PER_MSEC;
++	offset_us = (u64)READ_ONCE(
++		net->ipv4.sysctl_tcp_leo_rwnd_offset_ms) *
++		LEO_USEC_PER_MSEC;
++
++	if (!period_us)
++		return 0;
++
++	return div64_u64(now_us + period_us - (offset_us % period_us),
++			 period_us);
++}
++
++/* Per-socket effective factor; the experiment sysctl remains the initial seed. */
++static u32 leo_fb_effective_bdp_factor(struct sock *sk)
++{
++	struct tcp_leo_feedback_state *f = &tcp_sk(sk)->leo_state.feedback;
++
++	if (f->initialized && f->cfg.mode == 2)
++		return f->value[0];
++	return READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_leo_dynamic_bdp_factor);
++}
++
++static u32 leo_min_rwnd(struct sock *sk, u64 rate_Bps, u32 bdp_rtt_us)
++{
++	struct net *net = sock_net(sk);
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct inet_connection_sock *icsk = inet_csk(sk);
++	u32 min_segs;
++	u32 mss;
++	u32 scale;
++	u32 bdp_factor;
++	u64 mss_floor;
++	u64 bdp;
++	u64 bdp_floor;
++	u64 min_win;
++	u64 aligned;
++
++	/* The factor is an absolute BDP percentage, learned only in mode=2. */
++	bdp_factor = leo_fb_effective_bdp_factor(sk);
++
++	min_segs = max_t(u32, 1,
++		READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_min_segs));
++
++	bdp = div64_u64(rate_Bps * (u64)bdp_rtt_us,
++			LEO_USEC_PER_SEC);
++	bdp_floor = div64_u64(bdp * bdp_factor, 100);
++
++	mss = READ_ONCE(icsk->icsk_ack.rcv_mss);
++	if (!mss)
++		mss = READ_ONCE(tp->advmss);
++	if (!mss)
++		mss = TCP_MSS_DEFAULT;
++
++	scale = 1U << tp->rx_opt.rcv_wscale;
++	mss_floor = (u64)min_segs * mss;
++	min_win = max_t(u64, bdp_floor, mss_floor);
++
++	/* Align without allowing a u32 wrap after ALIGN(). */
++	aligned = ALIGN(min_win, (u64)scale);
++	return (u32)min_t(u64, aligned, U32_MAX);
++}
++
++static u32 leo_read_receiver_rtt_us(struct sock *sk)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct net *net = sock_net(sk);
++	u32 scaled;
++	u32 rtt_us;
++
++	scaled = READ_ONCE(tp->rcv_rtt_est.rtt_us);
++	rtt_us = scaled >> 3;
++
++	if (!rtt_us) {
++		rtt_us = max_t(u32, 1,
++			READ_ONCE(
++				net->ipv4.sysctl_tcp_leo_dynamic_fallback_rtt_ms)) *
++			LEO_USEC_PER_MSEC;
++	}
++
++	return rtt_us;
++}
++
++static u64 leo_fallback_rate_Bps(struct net *net)
++{
++    u64 mbps;
++
++    mbps = max_t(u32, 1,
++        READ_ONCE(net->ipv4.sysctl_tcp_leo_dynamic_fallback_rate_mbps));
++
++    /* Mbps -> bytes/s */
++    return div64_u64(mbps * 1000000ULL, 8);
++}
++
++static void leo_update_measurements(struct sock *sk, u32 normal_win,
++                    u64 now_us, enum tcp_leo_phase phase)
++{
++    struct tcp_sock *tp = tcp_sk(sk);
++    struct tcp_leo_dynamic_state *st = &tp->leo_state;
++    struct net *net = sock_net(sk);
++    u32 sample_ms;
++    u32 shift;
++    u32 rtt_sample_us;
++    u64 bytes_now;
++    u64 delta_bytes;
++    u64 delta_us;
++    u64 rate_sample_Bps;
++
++    sample_ms = max_t(u32, 1,
++        READ_ONCE(net->ipv4.sysctl_tcp_leo_dynamic_sample_ms));
++    shift = READ_ONCE(net->ipv4.sysctl_tcp_leo_dynamic_ewma_shift);
++
++    if (!st->initialized) {
++        memset(st, 0, offsetof(struct tcp_leo_dynamic_state, zero));
++        st->last_sample_us = now_us;
++        st->last_bytes_received = READ_ONCE(tp->bytes_received);
++        st->normal_rwnd_ewma = normal_win;
++        st->rtt_us = leo_read_receiver_rtt_us(sk);
++        st->rtt_baseline_us = st->rtt_us;
++        st->recv_rate_Bps_ewma = leo_fallback_rate_Bps(net);
++        st->current_phase = TCP_LEO_NORMAL;
++        st->initialized = 1;
++        return;
++    }
++
++    delta_us = now_us - st->last_sample_us;
++    if (delta_us < (u64)sample_ms * LEO_USEC_PER_MSEC)
++        return;
++
++    bytes_now = READ_ONCE(tp->bytes_received);
++    delta_bytes = bytes_now - st->last_bytes_received;
++
++    if (phase == TCP_LEO_NORMAL && delta_bytes) {
++        /*
++         * Keep the 50-ms measurement cadence, but smooth only real
++         * receive-rate samples.  Feeding a synthetic zero into the EWMA
++         * because one sampling interval happened to contain no data would
++         * collapse the BDP estimate and make the controller too aggressive.
++         *
++         * With sample_ms=50 and ewma_shift=2, the estimate reacts on roughly
++         * a few-hundred-ms time scale, which is a useful starting point for
++         * Starlink's bursty downlink.
++         */
++        rate_sample_Bps = div64_u64(
++            delta_bytes * LEO_USEC_PER_SEC, delta_us);
++        st->recv_rate_Bps_ewma = leo_ewma_u64(
++            st->recv_rate_Bps_ewma, rate_sample_Bps, shift);
++    }
++
++    rtt_sample_us = leo_read_receiver_rtt_us(sk);
++    st->rtt_us = rtt_sample_us;
++
++    if (phase == TCP_LEO_NORMAL) {
++        /*
++         * rtt_baseline_us is used as a base-RTT estimate for BDP.
++         * Do not EWMA queueing delay into the BDP floor: a temporary RTT
++         * increase should not make the minimum rwnd larger.  For the current
++         * short-lived experiment flows, a per-connection running minimum is
++         * a simple and stable baseline.
++         */
++        if (!st->rtt_baseline_us ||
++            rtt_sample_us < st->rtt_baseline_us)
++            st->rtt_baseline_us = rtt_sample_us;
++    }
++
++    /*
++     * Do not learn the window while our own controller is reducing it.
++     * Otherwise the controlled rwnd becomes the next 'normal' rwnd.
++     */
++    if (phase == TCP_LEO_NORMAL)
++        st->normal_rwnd_ewma = leo_ewma_u32(
++            st->normal_rwnd_ewma, normal_win, shift);
++
++    st->last_bytes_received = bytes_now;
++    st->last_sample_us = now_us;
++}
++
++/*
++ * Final receive-window floor for DRAIN/OUTAGE.
++ *
++ * This helper returns only the MSS floor. leo_edge_hold_target() combines
++ * it with frozen_min_rwnd, so the configured BDP floor still applies during
++ * DRAIN/OUTAGE.
++ */
++static u32 leo_mss_floor_rwnd(struct sock *sk)
++{
++	struct net *net = sock_net(sk);
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct inet_connection_sock *icsk = inet_csk(sk);
++	u32 min_segs;
++	u32 mss;
++	u32 scale;
++	u64 floor;
++	u64 aligned;
++
++	min_segs = max_t(u32, 1,
++		READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_min_segs));
++
++	mss = READ_ONCE(icsk->icsk_ack.rcv_mss);
++	if (!mss)
++		mss = READ_ONCE(tp->advmss);
++	if (!mss)
++		mss = TCP_MSS_DEFAULT;
++
++	scale = 1U << tp->rx_opt.rcv_wscale;
++
++	floor = (u64)min_segs * mss;
++
++	/*
++	 * Keep the advertised window aligned to the negotiated
++	 * receive-window scale.
++	 */
++	aligned = ALIGN(floor, (u64)scale);
++
++	return (u32)min_t(u64, aligned, U32_MAX);
++}
++
++
++/*
++ * Return how much sequence-space credit remains under the last
++ * advertised receive-window right edge.
++ *
++ * Linux TCP keeps:
++ *
++ *   rcv_wup = rcv_nxt corresponding to the last window update
++ *   rcv_wnd = last advertised window
++ *
++ * Therefore:
++ *
++ *   right_edge = rcv_wup + rcv_wnd
++ *
++ * and the currently remaining credit is:
++ *
++ *   right_edge - rcv_nxt
++ *
++ * If we advertise exactly this remaining amount, receiving new
++ * in-order data decreases rwnd by the same amount that rcv_nxt
++ * advances, keeping the advertised right edge fixed.
++ */
++static u32 leo_last_advertised_remaining(
++	const struct tcp_sock *tp)
++{
++	return tcp_receive_window(tp);
++}
++
++
++/*
++ * DRAIN/OUTAGE target.
++ *
++ * PRE has already reduced rwnd toward frozen_min_rwnd
++ * (for example 0.25 BDP).
++ *
++ * From DRAIN onward, do not keep advertising that same fixed
++ * window.  A fixed rwnd would move the advertised right edge
++ * forward whenever rcv_nxt advances and therefore continuously
++ * grant new sender credit.
++ *
++ * Instead hold the previously advertised right edge fixed.
++ *
++ * Example:
++ *
++ *   rcv_nxt = 100 KB, rwnd = 100 KB -> edge = 200 KB
++ *   receive 30 KB
++ *   rcv_nxt = 130 KB, rwnd =  70 KB -> edge = 200 KB
++ *
++ * Hold the right edge while the remaining credit exceeds frozen_min_rwnd.
++ * At the effective floor, keep a nonzero moving window; this grants some
++ * new credit as data arrives and is not a complete transmission stop.
++ */
++
++static u32 leo_edge_hold_target(struct sock *sk)
++{
++    struct tcp_sock *tp = tcp_sk(sk);
++    struct tcp_leo_dynamic_state *st = &tp->leo_state;
++
++    u32 remaining;
++    u32 floor;
++
++    remaining =
++        leo_last_advertised_remaining(tp);
++
++    floor = max(
++        leo_mss_floor_rwnd(sk),
++        st->frozen_min_rwnd
++    );
++
++    return max(remaining, floor);
++}
++
++
++static u32 leo_calc_pre_us(struct net *net,
++			   u32 start_rwnd,
++			   u32 min_rwnd,
++			   u64 rate_Bps,
++			   u32 rtt_us)
++{
++	u32 min_ms;
++	u32 max_ms;
++	u64 min_us;
++	u64 max_us;
++
++	u32 delta_bytes;
++	u64 bdp_bytes;
++
++	u64 avg_rate_Bps;
++	u64 pre_us;
++
++	min_ms = max_t(u32, 1,
++		READ_ONCE(
++			net->ipv4.sysctl_tcp_leo_dynamic_pre_min_ms));
++
++	max_ms = max_t(u32, 1,
++		READ_ONCE(
++			net->ipv4.sysctl_tcp_leo_dynamic_pre_max_ms));
++
++	if (min_ms > max_ms)
++		swap(min_ms, max_ms);
++
++	min_us = (u64)min_ms * LEO_USEC_PER_MSEC;
++	max_us = (u64)max_ms * LEO_USEC_PER_MSEC;
++
++	/*
++	 * Nothing to drain, or no usable rate/RTT estimate.
++	 */
++	if (start_rwnd <= min_rwnd ||
++	    !rate_Bps ||
++	    !rtt_us)
++		return (u32)min_us;
++
++	delta_bytes = start_rwnd - min_rwnd;
++
++	/*
++	 * BDP = rate * RTT
++	 *
++	 * mul_u64_u32_div() avoids an unnecessary intermediate
++	 * multiplication overflow.
++	 */
++	bdp_bytes = mul_u64_u32_div(
++		rate_Bps,
++		rtt_us,
++		(u32)LEO_USEC_PER_SEC);
++
++	if (!bdp_bytes) {
++		pre_us = div64_u64(
++			(u64)delta_bytes * LEO_USEC_PER_SEC,
++			rate_Bps);
++
++		return (u32)clamp_t(
++			u64,
++			pre_us,
++			min_us,
++			max_us);
++	}
++
++	/*
++	 * Case 1:
++	 *
++	 *   W_min >= BDP
++	 *
++	 * The entire PRE trajectory stays above BDP, so reducing rwnd
++	 * should not itself limit throughput.
++	 *
++	 * This is identical to the old calculation:
++	 *
++	 *   T = delta_window / R0
++	 */
++	if ((u64)min_rwnd >= bdp_bytes) {
++
++		avg_rate_Bps = rate_Bps;
++
++	/*
++	 * Case 2:
++	 *
++	 *   W_start <= BDP
++	 *
++	 * The entire PRE trajectory is rwnd-limited.
++	 *
++	 * Since W(t) decreases linearly, W / RTT also decreases
++	 * linearly.  Its average over the trajectory is:
++	 *
++	 *       W_start + W_min
++	 *   R = -----------------
++	 *            2 RTT
++	 */
++	} else if ((u64)start_rwnd <= bdp_bytes) {
++
++		u64 avg_wnd;
++
++		avg_wnd =
++			((u64)start_rwnd + (u64)min_rwnd) / 2;
++
++		avg_rate_Bps = mul_u64_u32_div(
++			avg_wnd,
++			(u32)LEO_USEC_PER_SEC,
++			rtt_us);
++
++		/*
++		 * Numerical/sanity protection:
++		 * the rwnd-limited model must never predict a rate above
++		 * the measured pre-handover receive rate.
++		 */
++		avg_rate_Bps =
++			min_t(u64, avg_rate_Bps, rate_Bps);
++
++	/*
++	 * Case 3:
++	 *
++	 *   W_start > BDP > W_min
++	 *
++	 * First part:
++	 *
++	 *   W_start -> BDP
++	 *
++	 * receives at approximately R0.
++	 *
++	 * Second part:
++	 *
++	 *   BDP -> W_min
++	 *
++	 * becomes rwnd-limited, with average rate:
++	 *
++	 *       BDP + W_min
++	 *   R = ---------------
++	 *          2 RTT
++	 *
++	 * Because the existing desired window trajectory is linear in
++	 * window space, calculate the average rate weighted by the
++	 * amount of window reduction in each region.
++	 */
++	} else {
++
++		u32 bdp_u32;
++		u32 high_bytes;
++		u32 low_bytes;
++
++		u64 avg_low_wnd;
++		u64 avg_low_rate_Bps;
++
++		u64 high_component;
++		u64 low_component;
++
++		/*
++		 * We are in start_rwnd > BDP, therefore BDP is guaranteed
++		 * to fit below the u32 start window in this branch.
++		 */
++		bdp_u32 = (u32)bdp_bytes;
++
++		high_bytes =
++			start_rwnd - bdp_u32;
++
++		low_bytes =
++			bdp_u32 - min_rwnd;
++
++		avg_low_wnd =
++			((u64)bdp_u32 +
++			 (u64)min_rwnd) / 2;
++
++		avg_low_rate_Bps =
++			mul_u64_u32_div(
++				avg_low_wnd,
++				(u32)LEO_USEC_PER_SEC,
++				rtt_us);
++
++		avg_low_rate_Bps =
++			min_t(u64,
++			      avg_low_rate_Bps,
++			      rate_Bps);
++
++		/*
++		 * Weighted average:
++		 *
++		 * R_avg =
++		 *   R0 * high_bytes / delta
++		 * + R_low_avg * low_bytes / delta
++		 *
++		 * mul_u64_u32_div() avoids large intermediate products.
++		 */
++		high_component =
++			mul_u64_u32_div(
++				rate_Bps,
++				high_bytes,
++				delta_bytes);
++
++		low_component =
++			mul_u64_u32_div(
++				avg_low_rate_Bps,
++				low_bytes,
++				delta_bytes);
++
++		avg_rate_Bps =
++			high_component +
++			low_component;
++	}
++
++	/*
++	 * Defensive fallback.
++	 */
++	if (!avg_rate_Bps)
++		avg_rate_Bps = 1;
++
++	/*
++	 * Required PRE duration:
++	 *
++	 *   T_pre =
++	 *       required receive-window advancement
++	 *       ------------------------------------
++	 *       expected average receive rate
++	 */
++	pre_us = div64_u64(
++		(u64)delta_bytes * LEO_USEC_PER_SEC,
++		avg_rate_Bps);
++
++	return (u32)clamp_t(
++		u64,
++		pre_us,
++		min_us,
++		max_us);
++}
++
++#include "tcp_redhat_feedback_impl.h"
++
++static u32 leo_prediction_guard_us(struct net *net)
++{
++    return (u32)(
++        (u64)READ_ONCE(
++            net->ipv4.sysctl_tcp_leo_dynamic_prediction_guard_ms)
++        * LEO_USEC_PER_MSEC
++    );
++}
++
++static u32 leo_calc_drain_us(struct net *net, u32 rtt_us)
++{
++    u64 min_us;
++    u64 max_us;
++    u64 drain_us;
++
++    min_us =
++        (u64)READ_ONCE(
++            net->ipv4.sysctl_tcp_leo_dynamic_drain_min_ms) *
++        LEO_USEC_PER_MSEC;
++
++    max_us =
++        (u64)READ_ONCE(
++            net->ipv4.sysctl_tcp_leo_dynamic_drain_max_ms) *
++        LEO_USEC_PER_MSEC;
++
++    if (min_us > max_us)
++        swap(min_us, max_us);
++
++    drain_us = rtt_us / 2;
++
++    return (u32)clamp_t(
++        u64,
++        drain_us,
++        min_us,
++        max_us);
++}
++
++/* Common finite interval used by both restoration stages. */
++static u32 leo_normal_restore_us(u32 rtt_us)
++{
++	/* Two stages must fit in frozen_recovery_us without overflow. */
++	return (u32)min_t(u64, 2ULL * max_t(u32, rtt_us, 1), U32_MAX / 2);
++}
++
++static u32 leo_calc_recovery_us(struct net *net, u32 rtt_us)
++{
++	if (!READ_ONCE(net->ipv4.sysctl_tcp_leo_dynamic_recovery_enable))
++		return 0;
++
++	return leo_normal_restore_us(rtt_us);
++}
++
++/* Use the NORMAL snapshot, never a rate learned during OUTAGE. */
++static u32 leo_resume_bdp_rwnd(struct sock *sk)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_dynamic_state *st = &tp->leo_state;
++	u64 bdp;
++	u64 scale = 1U << tp->rx_opt.rcv_wscale;
++
++	bdp = mul_u64_u32_div(st->frozen_recv_rate_Bps,
++			     st->frozen_bdp_rtt_us, (u32)LEO_USEC_PER_SEC);
++	bdp = max_t(u64, bdp, max(leo_mss_floor_rwnd(sk),
++				st->frozen_min_rwnd));
++	return (u32)min_t(u64, ALIGN(bdp, scale), U32_MAX);
++}
++
++/*
++ * Called after receive validation/window/memory checks, BEFORE insertion
++ * into either receive queue. Check the existing OFO intervals so a duplicate
++ * OFO segment cannot falsely terminate OUTAGE. A newly filled hole counts
++ * even when it is below the highest sequence number received so far.
++ */
++static bool leo_has_new_payload(const struct tcp_sock *tp, u32 seq, u32 end_seq)
++{
++	struct rb_node *node = tp->out_of_order_queue.rb_node;
++	struct sk_buff *skb;
++	u32 cursor = seq;
++
++	if (!after(end_seq, tp->rcv_nxt))
++		return false;
++	if (!after(seq, tp->rcv_nxt))
++		return true;
++
++	/* Find the interval containing cursor, if there is one. */
++	while (node) {
++		skb = rb_entry(node, struct sk_buff, rbnode);
++		if (before(cursor, TCP_SKB_CB(skb)->seq)) {
++			node = node->rb_left;
++		} else if (!before(cursor, TCP_SKB_CB(skb)->end_seq)) {
++			node = node->rb_right;
++		} else {
++			break;
++		}
++	}
++	if (!node)
++		return true;
++
++	for (;;) {
++		skb = rb_entry(node, struct sk_buff, rbnode);
++		cursor = TCP_SKB_CB(skb)->end_seq;
++		if (!before(cursor, end_seq))
++			return false;
++		node = rb_next(node);
++		if (!node)
++			return true;
++		skb = rb_entry(node, struct sk_buff, rbnode);
++		if (before(cursor, TCP_SKB_CB(skb)->seq))
++			return true;
++	}
++}
++
++void tcp_leo_dynamic_note_rx_data(struct sock *sk, u32 seq, u32 end_seq)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_dynamic_state *st = &tp->leo_state;
++
++	leo_zero_note_rx(sk, seq, end_seq);
++
++	if (!st->initialized || !st->frozen || st->recovery_started ||
++	    !tcp_leo_dynamic_active(sk))
++		return;
++	/* Ignore pre-H traffic and pure ACK/FIN-only segments. */
++	if (seq == end_seq ||
++	    leo_period_id(sock_net(sk), leo_now_real_us()) <= st->frozen_period_id)
++		return;
++	if (!leo_has_new_payload(tp, seq, end_seq))
++		return;
++
++	st->post_handover_data_seen = 1;
++	/* Send the new window in this packet's ACK, including on the fast path.
++	 * Do not call tcp_send_ack() here: the data/SACK queues are not updated yet.
++	 */
++	inet_csk_schedule_ack(sk);
++	inet_csk(sk)->icsk_ack.pending |= ICSK_ACK_NOW;
++}
++
++static u32 leo_calc_outage_us(struct net *net,
++                              u32 rtt_us,
++                              u32 rtt_min_us)
++{
++    u64 outage_us;
++    u64 min_us;
++    u64 max_us;
++    u64 guard_us;
++    u64 theoretical_min;
++    u64 prediction_guard_us;
++    u64 max_bound_us;
++
++    min_us =
++        (u64)READ_ONCE(
++            net->ipv4.sysctl_tcp_leo_dynamic_outage_min_ms) *
++        LEO_USEC_PER_MSEC;
++
++    max_us =
++        (u64)READ_ONCE(
++            net->ipv4.sysctl_tcp_leo_dynamic_outage_max_ms) *
++        LEO_USEC_PER_MSEC;
++
++    guard_us =
++        (u64)READ_ONCE(
++            net->ipv4.sysctl_tcp_leo_dynamic_outage_guard_ms) *
++        LEO_USEC_PER_MSEC;
++    prediction_guard_us = leo_prediction_guard_us(net);
++
++    if (min_us > max_us)
++        swap(min_us, max_us);
++
++    if (rtt_us > rtt_min_us)
++        theoretical_min =
++            (rtt_us - rtt_min_us) / 2;
++    else
++        theoretical_min = 0;
++
++    if (READ_ONCE(
++            net->ipv4.sysctl_tcp_leo_dynamic_pred_guard_to_outage)) {
++        outage_us =
++            theoretical_min + guard_us + prediction_guard_us;
++        max_bound_us = max_us + prediction_guard_us;
++    } else {
++        /*
++         * Recommended CUBIC setting: prediction_guard is used only on the
++         * pre-handover side.  OUTAGE then contains only the RTT-derived
++         * minimum plus outage_guard.
++         */
++        outage_us = theoretical_min + guard_us;
++        max_bound_us = max_us;
++    }
++
++    outage_us = clamp_t(
++        u64,
++        outage_us,
++        min_us,
++        max_bound_us);
++
++    /*
++     * Bound this scheduled parameter. Actual OUTAGE release after predicted
++     * H is controlled separately by new-payload arrival or the fallback.
++     */
++    outage_us =
++        min_t(u64, outage_us, rtt_us / 2);
++
++    return (u32)outage_us;
++}
++
++static u64 leo_required_freeze_ahead_us(
++	struct sock *sk,
++	u32 normal_win)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_dynamic_state *st = &tp->leo_state;
++	struct net *net = sock_net(sk);
++	u32 min_rwnd;
++	u32 start_rwnd;
++	u32 rtt_us;
++	u32 bdp_rtt_us;
++	u32 pre_us;
++	u64 rate_Bps;
++	u64 guard_us;
++	u64 drain_us;
++	u64 prediction_guard_us;
++
++	rtt_us = st->rtt_us ?
++		st->rtt_us : leo_read_receiver_rtt_us(sk);
++
++	/* Use base RTT, not queue-inflated RTT, for the BDP floor. */
++	bdp_rtt_us = st->rtt_baseline_us ?
++		st->rtt_baseline_us : rtt_us;
++
++	rate_Bps = st->recv_rate_Bps_ewma ?
++		st->recv_rate_Bps_ewma : leo_fallback_rate_Bps(net);
++
++	min_rwnd = leo_min_rwnd(sk, rate_Bps, bdp_rtt_us);
++	min_rwnd = min(min_rwnd, normal_win);
++
++	start_rwnd = st->normal_rwnd_ewma ?
++		st->normal_rwnd_ewma : normal_win;
++	start_rwnd = min(start_rwnd, normal_win);
++	start_rwnd = max(start_rwnd, min_rwnd);
++	start_rwnd = max(start_rwnd, tcp_receive_window(tp));
++
++    pre_us = leo_calc_pre_us(net,
++                start_rwnd,
++                min_rwnd,
++                rate_Bps,
++                rtt_us);
++
++	drain_us = leo_calc_drain_us(net, rtt_us);
++	prediction_guard_us = leo_prediction_guard_us(net);
++
++	guard_us =
++		(u64)READ_ONCE(
++			net->ipv4.sysctl_tcp_leo_dynamic_freeze_guard_ms) *
++		LEO_USEC_PER_MSEC;
++
++	/*
++	 * Do not shorten PRE here merely because the BDP is small.  Without a
++	 * normal-rwnd cap, the receiver may already have advertised several MB
++	 * of sequence-space credit.  The shrink-safe PRE still needs enough ACK
++	 * advancement to consume that previously advertised window.
++	 */
++	return (u64)pre_us + rtt_us / 2 + drain_us +
++		guard_us + prediction_guard_us;
++}
++
++static void leo_freeze_parameters(struct sock *sk, u32 normal_win,
++				  u64 now_us)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_dynamic_state *st = &tp->leo_state;
++	struct net *net = sock_net(sk);
++	u32 min_rwnd;
++	u32 start_rwnd;
++	u32 rtt_us;
++	u32 bdp_rtt_us;
++	u64 rate_Bps;
++	u32 pre_start_rwnd;
++
++	/*
++	 * Compute RTT/rate/min_rwnd before start_rwnd.  The previous version
++	 * used min_rwnd in max(start_rwnd, min_rwnd) before initializing it.
++	 */
++	rtt_us = st->rtt_us ?
++		st->rtt_us : leo_read_receiver_rtt_us(sk);
++	bdp_rtt_us = st->rtt_baseline_us ?
++		st->rtt_baseline_us : rtt_us;
++	rate_Bps = st->recv_rate_Bps_ewma ?
++		st->recv_rate_Bps_ewma : leo_fallback_rate_Bps(net);
++
++	min_rwnd = leo_min_rwnd(sk, rate_Bps, bdp_rtt_us);
++	/* Ordinary TCP remains the absolute upper bound. */
++	min_rwnd = min(min_rwnd, normal_win);
++
++	start_rwnd = st->normal_rwnd_ewma ?
++		st->normal_rwnd_ewma : normal_win;
++	start_rwnd = min(start_rwnd, normal_win);
++	start_rwnd = max(start_rwnd, min_rwnd);
++
++	st->frozen_period_id = leo_period_id(net, now_us);
++	st->frozen_rtt_us = rtt_us;
++	st->frozen_bdp_rtt_us = bdp_rtt_us;
++	st->frozen_rtt_half_us = rtt_us / 2;
++	st->frozen_recv_rate_Bps = rate_Bps;
++	st->frozen_start_rwnd = start_rwnd;
++	pre_start_rwnd = max(start_rwnd, tcp_receive_window(tp));
++	st->frozen_min_rwnd = min_rwnd;
++	st->frozen_pre_us = leo_calc_pre_us(net, pre_start_rwnd, min_rwnd,
++				       rate_Bps, rtt_us);
++	st->frozen_outage_us = leo_calc_outage_us(net, rtt_us,
++					       bdp_rtt_us);
++	st->frozen_drain_us = leo_calc_drain_us(net, rtt_us);
++	st->frozen_bdp_recovery_us = leo_fb_ramp_duration(sk,
++		leo_calc_recovery_us(net, rtt_us), 1);
++	st->frozen_normal_restore_us = leo_fb_ramp_duration(sk,
++		leo_normal_restore_us(rtt_us), 2);
++	st->frozen_recovery_us = st->frozen_bdp_recovery_us +
++		st->frozen_normal_restore_us;
++	/* Fallback is evaluated on the next TCP/window callback, not a new timer. */
++	st->frozen_resume_timeout_us = (u32)min_t(u64,
++		max_t(u64, 2ULL * rtt_us,
++			(u64)READ_ONCE(net->ipv4.sysctl_tcp_leo_dynamic_outage_max_ms) *
++			LEO_USEC_PER_MSEC), U32_MAX);
++	st->post_handover_data_seen = 0;
++	st->frozen_prediction_guard_us = leo_prediction_guard_us(net);
++	st->pre_started = 0;
++	st->recovery_started = 0;
++	st->recovery_start_real_us = 0;
++	st->recovery_start_mono_us = 0;
++	st->recovery_start_wnd = 0;
++	st->recovery_end_wnd = 0;
++	st->frozen_pre_start_wnd = 0;
++	st->frozen_pre_start_rcv_nxt = 0;
++	st->pre_handover_rcv_nxt = READ_ONCE(tp->rcv_nxt);
++	st->frozen = 1;
++	leo_fb_snapshot(sk);
++
++	pr_info_ratelimited(
++		"LEO freeze: rtt=%lluus base_rtt=%lluus half=%lluus "
++		"rate=%lluBps rwnd=%llu min=%llu pre=%lluus "
++		"drain=%lluus pred_guard=%lluus "
++		"effective_drain=%lluus outage=%lluus recovery=%lluus\n",
++		(unsigned long long)st->frozen_rtt_us,
++		(unsigned long long)bdp_rtt_us,
++		(unsigned long long)st->frozen_rtt_half_us,
++		(unsigned long long)st->frozen_recv_rate_Bps,
++		(unsigned long long)st->frozen_start_rwnd,
++		(unsigned long long)st->frozen_min_rwnd,
++		(unsigned long long)st->frozen_pre_us,
++		(unsigned long long)st->frozen_drain_us,
++		(unsigned long long)st->frozen_prediction_guard_us,
++		(unsigned long long)(
++			st->frozen_drain_us +
++			st->frozen_prediction_guard_us),
++		(unsigned long long)st->frozen_outage_us,
++		(unsigned long long)st->frozen_recovery_us);
++}
++
++static void leo_maybe_arm_post_handover_quickack(
++	struct sock *sk,
++	u64 old_period_id,
++	u64 current_period_id)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_dynamic_state *st = &tp->leo_state;
++	struct net *net = sock_net(sk);
++
++	if (current_period_id <= old_period_id)
++		return;
++
++	if (READ_ONCE(
++		net->ipv4.sysctl_tcp_leo_dynamic_quickack_pkts) <= 0)
++		return;
++
++	/*
++	 * QUICKACK must be armed only once for each handover period.
++	 *
++	 * tcp_input.c consumes leo_post_ho_quickack and resets it,
++	 * so that flag alone cannot be used to detect whether QUICKACK
++	 * has already been armed during the current handover.
++	 */
++	if (st->quickack_armed_period_id == current_period_id)
++		return;
++
++	st->quickack_armed_period_id = current_period_id;
++	tp->leo_post_ho_quickack = 1;
++
++	if (READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_debug))
++		pr_info_ratelimited(
++			"LEO quickack armed: period=%llu -> %llu\n",
++			(unsigned long long)old_period_id,
++			(unsigned long long)current_period_id);
++}
++
++static void leo_maybe_freeze(struct sock *sk, u32 normal_win, u64 now_us)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_dynamic_state *st = &tp->leo_state;
++	struct net *net = sock_net(sk);
++	u64 period_us;
++	u64 pos_us;
++	u64 current_period_id;
++	u64 until_handover_us;
++	u64 freeze_ahead_us;
++
++	period_us = (u64)READ_ONCE(
++		net->ipv4.sysctl_tcp_leo_rwnd_period_ms) *
++		LEO_USEC_PER_MSEC;
++	if (!period_us)
++		return;
++
++	pos_us = leo_period_position_us(net, now_us);
++	current_period_id = leo_period_id(net, now_us);
++	until_handover_us = period_us - pos_us;
++	freeze_ahead_us = leo_required_freeze_ahead_us(sk, normal_win);
++
++	/*
++	 * Boundary crossing is an event; phase observation is only a lazy sample
++	 * of the time-based state machine.  Arm post-handover QUICKACK from the
++	 * boundary crossing so skipped phases cannot suppress it.
++	 */
++	if (st->frozen && current_period_id > st->frozen_period_id &&
++	    (!st->frozen_recovery_us || !st->recovery_started))
++		leo_maybe_arm_post_handover_quickack(
++			sk, st->frozen_period_id, current_period_id);
++
++	/*
++	 * Keep the snapshot through the common receive-resumption gate and ramp.
++	 * A disabled ramp must NOT bypass the OUTAGE gate.
++	 */
++	if (st->frozen && st->recovery_started) {
++		u64 recovery_elapsed_us =
++			leo_now_mono_us() - st->recovery_start_mono_us;
++
++		if (recovery_elapsed_us >= st->frozen_recovery_us)
++			st->frozen = 0;
++	}
++
++	if (!st->frozen && until_handover_us <= freeze_ahead_us)
++		leo_freeze_parameters(sk, normal_win, now_us);
++}
++
++static enum tcp_leo_phase leo_phase(struct sock *sk, u64 now_us,
++                    u64 *elapsed_us)
++{
++    struct tcp_sock *tp = tcp_sk(sk);
++    struct tcp_leo_dynamic_state *st = &tp->leo_state;
++    struct net *net = sock_net(sk);
++    u64 period_us;
++    u64 pos_us;
++    u64 current_period_id;
++    u64 pre_start_us;
++    u64 outage_start_us;
++    u64 drain_start_us;
++    u64 prediction_guard_us;
++
++    *elapsed_us = 0;
++
++    if (!st->frozen)
++        return TCP_LEO_NORMAL;
++
++    period_us = (u64)READ_ONCE(
++        net->ipv4.sysctl_tcp_leo_rwnd_period_ms) *
++        LEO_USEC_PER_MSEC;
++    if (!period_us)
++        return TCP_LEO_NORMAL;
++
++    pos_us = leo_period_position_us(net, now_us);
++    current_period_id = leo_period_id(net, now_us);
++    prediction_guard_us = st->frozen_prediction_guard_us;
++
++    /*
++     * Before the predicted handover boundary, use the original
++     * scheduled PRE -> DRAIN -> OUTAGE timeline.
++     */
++    if (current_period_id == st->frozen_period_id) {
++		st->pre_handover_rcv_nxt = READ_ONCE(tp->rcv_nxt);
++        outage_start_us =
++            period_us > st->frozen_rtt_half_us ?
++            period_us - st->frozen_rtt_half_us : 0;
++
++        drain_start_us =
++            outage_start_us >
++                st->frozen_drain_us + prediction_guard_us ?
++            outage_start_us -
++                st->frozen_drain_us -
++                prediction_guard_us : 0;
++
++        pre_start_us =
++            drain_start_us > st->frozen_pre_us ?
++            drain_start_us - st->frozen_pre_us : 0;
++
++        if (pos_us >= pre_start_us &&
++            pos_us < drain_start_us) {
++            *elapsed_us = pos_us - pre_start_us;
++            return TCP_LEO_PRE_HANDOVER;
++        }
++
++        if (pos_us >= drain_start_us &&
++            pos_us < outage_start_us) {
++            *elapsed_us = pos_us - drain_start_us;
++            return TCP_LEO_DRAIN;
++        }
++
++        if (pos_us >= outage_start_us) {
++			*elapsed_us = pos_us - outage_start_us;
++			return TCP_LEO_OUTAGE;
++		}
++
++        /*
++         * Do not start recovery before predicted H even if the
++         * configured OUTAGE is shorter than RTT/2.
++         */
++        return TCP_LEO_NORMAL;
++    }
++
++    /*
++     * Both enable modes wait for the SAME post-H new-payload event.
++     * No rcv_nxt gate: valid OFO data can prove receive resumption while a
++     * preceding hole is still waiting for retransmission.
++     */
++	if (current_period_id > st->frozen_period_id) {
++		if (!st->recovery_started) {
++			u64 post_h_us;
++			u32 remaining;
++			u32 resume_bdp;
++			bool timed_out;
++
++			post_h_us = (current_period_id - st->frozen_period_id - 1) *
++				period_us + pos_us;
++			timed_out = post_h_us >= st->frozen_resume_timeout_us;
++			if (!st->post_handover_data_seen && !timed_out)
++				return TCP_LEO_OUTAGE;
++
++			/* This latch records OUTAGE release even when the ramp is off. */
++			st->recovery_started = 1;
++			st->recovery_start_real_us = now_us;
++			st->recovery_start_mono_us = leo_now_mono_us();
++			remaining = leo_last_advertised_remaining(tp);
++			resume_bdp = leo_resume_bdp_rwnd(sk);
++			/* Both modes have the same initial 1-BDP target. Do not make the
++			 * initial jump to BDP when the ramp is enabled.
++			 */
++			st->recovery_end_wnd = resume_bdp;
++			st->recovery_start_wnd = max(remaining,
++				max(leo_mss_floor_rwnd(sk), st->frozen_min_rwnd));
++			if (st->recovery_start_wnd >= st->recovery_end_wnd)
++				st->frozen_bdp_recovery_us = 0;
++			st->frozen_recovery_us = st->frozen_bdp_recovery_us +
++				st->frozen_normal_restore_us;
++
++			if (READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_debug))
++				pr_info("LEO outage release: reason=%s post_h=%lluus "
++					"start=%u end=%u bdp_target=%u remaining=%u "
++					"bdp_ramp=%uus normal_restore=%uus total=%uus "
++					"rtt=%uus base_rtt=%uus\n",
++					st->post_handover_data_seen ? "new_payload" : "timeout",
++					(unsigned long long)post_h_us,
++					st->recovery_start_wnd, st->recovery_end_wnd,
++					resume_bdp, remaining, st->frozen_bdp_recovery_us,
++					st->frozen_normal_restore_us, st->frozen_recovery_us,
++					st->frozen_rtt_us, st->frozen_bdp_rtt_us);
++		}
++
++		*elapsed_us = leo_now_mono_us() - st->recovery_start_mono_us;
++		if (*elapsed_us < st->frozen_recovery_us)
++			return TCP_LEO_RECOVERY;
++		st->frozen = 0;
++	}
++	return TCP_LEO_NORMAL;
++}
++
++static u32 leo_pre_target(
++	const struct tcp_sock *tp,
++	const struct tcp_leo_dynamic_state *st,
++	u64 elapsed_us)
++{
++	u64 planned;
++	u64 received;
++	u64 reduction;
++	u32 delta_wnd;
++
++	if (!st->pre_started)
++		return st->frozen_start_rwnd;
++
++	if (st->frozen_pre_start_wnd <= st->frozen_min_rwnd)
++		return st->frozen_min_rwnd;
++
++	if (!st->frozen_pre_us)
++		return st->frozen_pre_start_wnd;
++
++	delta_wnd =
++		st->frozen_pre_start_wnd -
++		st->frozen_min_rwnd;
++
++	planned = div64_u64(
++		(u64)delta_wnd *
++		min_t(u64, elapsed_us, st->frozen_pre_us),
++		st->frozen_pre_us);
++
++	received =
++		(u32)(READ_ONCE(tp->rcv_nxt) -
++		      st->frozen_pre_start_rcv_nxt);
++
++	reduction = min(planned, received);
++	reduction = min_t(u64, reduction, delta_wnd);
++
++	return st->frozen_pre_start_wnd -
++	       (u32)reduction;
++}
++
++static u32 leo_window_lerp(u32 start, u32 end, u64 elapsed_us, u32 duration_us)
++{
++	if (end <= start || !duration_us)
++		return end;
++	return start + (u32)div64_u64((u64)(end - start) *
++		min_t(u64, elapsed_us, duration_us), duration_us);
++}
++
++static u32 leo_recovery_target(
++	const struct tcp_leo_dynamic_state *st,
++	u32 normal_win,
++	u64 elapsed_us)
++{
++	u32 start_wnd = st->recovery_start_wnd;
++	u32 bdp_wnd = st->recovery_end_wnd;
++	u32 first_us = st->frozen_bdp_recovery_us;
++
++	/* Enabled: restore remaining OUTAGE credit to BDP over two RTTs.
++	 * Disabled: first_us is zero, so the first update opens to BDP.
++	 */
++	if (elapsed_us < first_us)
++		return min(normal_win, leo_window_lerp(start_wnd, bdp_wnd,
++						 elapsed_us, first_us));
++
++	/* A finite, shared return to the live ordinary TCP window follows.
++	 * This is not a persistent NORMAL cap, nor a ramp to an EWMA window
++	 * that could leave an extra jump when ordinary TCP resumes.
++	 * Preserve any larger credit that was already outstanding at release.
++	 */
++	start_wnd = max(start_wnd, bdp_wnd);
++	return leo_window_lerp(min(start_wnd, normal_win), normal_win,
++		elapsed_us - first_us, st->frozen_normal_restore_us);
++}
++
++// static u32 leo_safe_target(
++//     const struct tcp_sock *tp,
++// 	const struct tcp_leo_dynamic_state *st,
++// 	u32 desired)
++// {
++// 	u32 received;
++// 	u32 max_reduction;
++// 	u32 safe_target;
++
++// 	/* Defensive guard for a skipped PRE callback or an empty window. */
++// 	if (!st->pre_started ||
++// 	    st->frozen_pre_start_wnd <= st->frozen_min_rwnd)
++// 		return max(desired, st->frozen_min_rwnd);
++
++// 	received = READ_ONCE(tp->rcv_nxt) -
++// 		   st->frozen_pre_start_rcv_nxt;
++
++// 	max_reduction = min_t(u32,
++// 			      received,
++// 			      st->frozen_pre_start_wnd -
++// 			      st->frozen_min_rwnd);
++
++// 	safe_target = st->frozen_pre_start_wnd -
++// 		      max_reduction;
++
++// 	return max(desired, safe_target);
++// }
++
++void tcp_leo_dynamic_init(struct sock *sk)
++{
++    struct tcp_sock *tp = tcp_sk(sk);
++
++    memset(&tp->leo_state, 0, offsetof(struct tcp_leo_dynamic_state, zero));
++    tp->leo_state.current_phase = TCP_LEO_NORMAL;
++}
++
++bool tcp_leo_dynamic_active(const struct sock *sk)
++{
++	struct net *net = sock_net(sk);
++
++	if (!READ_ONCE(
++		net->ipv4.sysctl_tcp_leo_rwnd_enable))
++		return false;
++
++	if (!READ_ONCE(
++		net->ipv4.sysctl_tcp_leo_dynamic_enable))
++		return false;
++
++	return tcp_leo_port_matches(sk);
++}
++
++u32 tcp_leo_dynamic_target(struct sock *sk, u32 normal_win)
++{
++    struct tcp_sock *tp = tcp_sk(sk);
++    struct tcp_leo_dynamic_state *st = &tp->leo_state;
++    struct net *net = sock_net(sk);
++    enum tcp_leo_phase phase;
++    enum tcp_leo_phase old_phase;
++    u64 elapsed_us;
++    u64 now_real_us;
++    u64 now_mono_us;
++    u32 target;
++    u32 progress_pct;
++    u32 received;
++    u32 required;
++    u32 safe_target;
++    bool min_reached;
++
++	if (!tcp_leo_dynamic_active(sk))
++		return normal_win;
++
++    if (!leo_zero_requested(sk))
++        leo_zero_exit_if_needed(sk);
++
++    old_phase = st->current_phase;
++
++    now_real_us = leo_now_real_us();
++    now_mono_us = leo_now_mono_us();
++
++    if (!st->initialized){
++        leo_update_measurements(sk, normal_win, now_mono_us, TCP_LEO_NORMAL);
++    }
++    if (leo_zero_requested(sk))
++        return leo_zero_target(sk, normal_win, now_real_us, now_mono_us);
++
++    leo_fb_sync(sk);
++    leo_fb_observe(sk, now_mono_us);
++    leo_maybe_freeze(sk, normal_win, now_real_us);
++    phase = leo_phase(sk, now_real_us, &elapsed_us);
++    if (old_phase != phase) {
++        pr_info_ratelimited(
++            "LEO phase %d -> %d, elapsed=%lluus\n",
++            old_phase,
++            phase,
++            (unsigned long long)elapsed_us);
++    }
++    leo_update_measurements(sk, normal_win, now_mono_us, phase);
++	if (old_phase != phase &&
++		(phase == TCP_LEO_DRAIN ||
++		phase == TCP_LEO_OUTAGE) &&
++		READ_ONCE(
++			net->ipv4.sysctl_tcp_leo_rwnd_debug)) {
++
++		pr_info(
++			"LEO edge_hold: phase=%d "
++			"remaining=%u mss_floor=%u "
++			"bdp_floor=%u effective_floor=%u\n",
++			phase,
++			leo_last_advertised_remaining(tp),
++			leo_mss_floor_rwnd(sk),
++			st->frozen_min_rwnd,
++			max(leo_mss_floor_rwnd(sk),
++				st->frozen_min_rwnd)
++		);
++	}
++    if (phase == TCP_LEO_PRE_HANDOVER &&
++        old_phase != TCP_LEO_PRE_HANDOVER) {
++		st->frozen_pre_start_wnd =
++			max(
++				st->frozen_start_rwnd,
++				tcp_receive_window(tp));
++
++		st->frozen_pre_start_wnd =
++			max(
++				st->frozen_pre_start_wnd,
++				st->frozen_min_rwnd);
++
++		st->frozen_pre_start_rcv_nxt =
++			READ_ONCE(tp->rcv_nxt);
++
++		st->pre_started = 1;
++    }
++	if ((phase == TCP_LEO_PRE_HANDOVER ||
++		phase == TCP_LEO_OUTAGE ||
++		phase == TCP_LEO_DRAIN) &&
++		!st->pre_started) {
++
++		st->frozen_pre_start_wnd =
++			max(
++				st->frozen_start_rwnd,
++				tcp_receive_window(tp));
++
++		st->frozen_pre_start_wnd =
++			max(
++				st->frozen_pre_start_wnd,
++				st->frozen_min_rwnd);
++
++		st->frozen_pre_start_rcv_nxt =
++			READ_ONCE(tp->rcv_nxt);
++
++		st->pre_started = 1;
++	}
++    if (st->pre_started &&
++        old_phase == TCP_LEO_PRE_HANDOVER &&
++        phase != TCP_LEO_PRE_HANDOVER) {
++
++        if (st->frozen_pre_start_wnd >
++            st->frozen_min_rwnd) {
++
++            required =
++                st->frozen_pre_start_wnd -
++                st->frozen_min_rwnd;
++
++            received =
++                (u32)(READ_ONCE(tp->rcv_nxt) -
++                    st->frozen_pre_start_rcv_nxt);
++
++            safe_target =
++                st->frozen_pre_start_wnd -
++                min_t(u32, received, required);
++
++            min_reached =
++                received >= required;
++
++        } else {
++            required = 0;
++            received = 0;
++            safe_target = st->frozen_min_rwnd;
++            min_reached = true;
++        }
++        if (required)
++            progress_pct =
++                min_t(u32, 100,
++                    div_u64((u64)received * 100, required));
++        else
++            progress_pct = 100;
++
++        pr_info(
++            "LEO pre_end: received=%u required=%u progress=%u%% "
++            "safe_target=%u min=%u min_reached=%u "
++            "old_phase=%d new_phase=%d\n",
++            received,
++            required,
++            progress_pct,
++            safe_target,
++            st->frozen_min_rwnd,
++            min_reached ? 1 : 0,
++            old_phase,
++            phase);
++    }
++
++    leo_fb_on_phase(sk, old_phase, phase, now_real_us, now_mono_us, normal_win);
++    st->current_phase = phase;
++
++	switch (phase) {
++	case TCP_LEO_PRE_HANDOVER:
++		target = leo_pre_target(
++			tp, st, elapsed_us);
++		break;
++	case TCP_LEO_DRAIN:
++	case TCP_LEO_OUTAGE:
++		target = leo_edge_hold_target(sk);
++		break;
++	case TCP_LEO_RECOVERY:
++		target = leo_recovery_target(
++			st, normal_win, elapsed_us);
++		break;
++	case TCP_LEO_NORMAL:
++	default:
++		target = normal_win;
++		break;
++	}
++
++    /* Never advertise more than ordinary TCP currently allows. */
++    return min(target, normal_win);
++}
++#include "tcp_redhat_zero_impl.h"
+diff --git a/net/ipv4/tcp_redhat_feedback_core.h b/net/ipv4/tcp_redhat_feedback_core.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a845b26ca3d47db06507a4266d1fd605b8b2ed6b
+--- /dev/null
++++ b/net/ipv4/tcp_redhat_feedback_core.h
+@@ -0,0 +1,259 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _TCP_REDHAT_FEEDBACK_CORE_H
++#define _TCP_REDHAT_FEEDBACK_CORE_H
++#include <net/tcp_redhat_feedback.h>
++
++static inline u64 leo_fb_div(u64 a, u64 b)
++{
++#ifdef REDHAT_FB_TEST
++	return a / b;
++#else
++	return div64_u64(a, b);
++#endif
++}
++
++static inline u64 leo_fb_min(u64 a, u64 b) { return a < b ? a : b; }
++static inline u32 leo_fb_clamp(u32 n, u32 lo, u32 hi)
++{
++	return n < lo ? lo : (n > hi ? hi : n);
++}
++
++static inline void leo_fb_core_init(struct tcp_leo_feedback_state *f,
++				    const struct leo_fb_config *cfg)
++{
++	memset(f, 0, sizeof(*f));
++	f->cfg = *cfg;
++	f->value[0] = cfg->mode == 2 ?
++		leo_fb_clamp(cfg->initial_bdp_factor, LEO_FB_BDP_MIN, LEO_FB_BDP_MAX) :
++		cfg->initial_bdp_factor;
++	f->value[1] = f->value[2] = LEO_FB_GAIN_BASE;
++	/* BDP first tries higher, m1 shorter, m2 longer. */
++	f->direction_mask = (1U << 0) | (1U << 2);
++	f->cursor = 0;
++	f->initialized = 1;
++}
++
++static inline u64 leo_fb_score(const struct leo_fb_event *e)
++{
++	return e->pre_deficit_us + e->post_deficit_us +
++		leo_fb_div(e->gap_us * LEO_FB_GAP_WEIGHT, 1000);
++}
++
++static inline void leo_fb_close_bin(struct leo_fb_event *e)
++{
++	u64 dt = e->bin_end_us - e->bin_start_us;
++	u64 delivered_us = leo_fb_div(e->bin_bytes * 1000000ULL,
++				      e->ref_rate);
++	u64 deficit = dt - leo_fb_min(dt, delivered_us);
++
++	if (e->bin_start_us < e->h_us) {
++		e->pre_deficit_us += deficit;
++		e->pre_bytes += e->bin_bytes;
++	} else {
++		e->post_deficit_us += deficit;
++		e->post_bytes += e->bin_bytes;
++		if (!e->bin_bytes)
++			e->post_zero_us += dt;
++	}
++	e->bin_start_us = e->bin_end_us;
++	e->bin_end_us = leo_fb_min(e->bin_start_us + LEO_FB_BIN_US,
++		 e->bin_start_us < e->h_us ? e->h_us : e->end_us);
++	e->bin_bytes = 0;
++}
++
++static inline void leo_fb_core_begin(struct tcp_leo_feedback_state *f,
++		u64 now, u64 h, u64 h_real, u64 id, u64 rate, u32 seq,
++		u32 ofo, u32 floor, u32 start_window, u64 pre_boundary)
++{
++	struct leo_fb_event *e = &f->event;
++	unsigned int i;
++
++	memset(e, 0, sizeof(*e));
++	e->active = 1;
++	e->id = id;
++	e->h_us = h;
++	e->h_real_us = h_real;
++	e->end_us = h + (u64)f->cfg.post_ms * 1000;
++	e->start_us = e->last_us = e->bin_start_us = now;
++	e->bin_end_us = leo_fb_min(now + LEO_FB_BIN_US, h);
++	e->last_seq = seq;
++	e->last_ofo = ofo;
++	e->ref_rate = rate ? rate : 1;
++	e->floor = floor;
++	e->start_window = start_window;
++	e->pre_boundary_us = pre_boundary;
++	for (i = 0; i < 3; i++)
++		e->used_value[i] = f->value[i];
++}
++
++/*
++ * Call AFTER receive-queue changes. Bytes belong to the callback's bin;
++ * empty bins across callback gaps are explicitly closed as zero delivery.
++ * Never spread a post-deadline arrival backwards into the observation.
++ * Return 1 once, on fixed-horizon completion (possibly a late callback).
++ */
++static inline int leo_fb_core_tick(struct tcp_leo_feedback_state *f,
++				   u64 now, u32 seq, u32 ofo)
++{
++	struct leo_fb_event *e = &f->event;
++	u64 lo, hi;
++	u32 delta;
++
++	if (!e->active)
++		return 0;
++	if (now < e->last_us) {
++		e->flags |= LEO_FB_BAD_CLOCK;
++		return 0;
++	}
++	delta = seq - e->last_seq;
++	if (delta > 0x7fffffffU) {
++		e->flags |= LEO_FB_BAD_SEQUENCE;
++		delta = 0;
++	}
++	lo = e->last_us > e->h_us ? e->last_us : e->h_us;
++	hi = leo_fb_min(now, e->end_us);
++	if (e->last_ofo && hi > lo)
++		e->gap_us += hi - lo;
++	while (e->bin_start_us < e->end_us && now >= e->bin_end_us)
++		leo_fb_close_bin(e);
++	if (now < e->end_us)
++		e->bin_bytes += delta;
++	e->last_us = now;
++	e->last_seq = seq;
++	e->last_ofo = ofo;
++	if (now < e->end_us)
++		return 0;
++	e->active = 0;
++	e->finish_late_us = now - e->end_us;
++	if (!e->pre_checked)
++		e->flags |= LEO_FB_BAD_PRE_END;
++	if (!e->released)
++		e->flags |= LEO_FB_BAD_NO_RELEASE;
++	return 1;
++}
++
++static inline void leo_fb_block_add(struct leo_fb_block *b,
++				    const struct leo_fb_event *e)
++{
++	b->count++;
++	b->score += leo_fb_score(e);
++	b->gap += e->gap_us;
++	b->ref_rate += e->ref_rate;
++	b->pre_bad += !!e->pre_excess;
++	b->m1_used += !!e->used_m1_us;
++}
++
++static inline void leo_fb_rollback(struct tcp_leo_feedback_state *f)
++{
++	if (f->trial_active) {
++		f->value[f->trial_coord] = f->trial_old;
++	}
++	f->trial_active = 0;
++	f->invalid_trial = 0;
++	memset(&f->block, 0, sizeof(f->block));
++	memset(&f->baseline, 0, sizeof(f->baseline));
++}
++
++/* Change BDP percent or one recovery multiplier for the NEXT snapshot. */
++static inline enum leo_fb_action
++leo_fb_core_feedback(struct tcp_leo_feedback_state *f)
++{
++	struct leo_fb_event *e = &f->event;
++	u64 base_score, trial_score, base_gap, trial_gap, rb, rt, diff;
++	u32 coord, n, value, step, lo, hi, selected = 0;
++	int positive;
++
++	f->decision_reason = 0;
++	if (f->cfg.mode != 2)
++		return LEO_FB_OBSERVE;
++	if (e->flags) {
++		f->decision_reason = 32;
++		if (f->trial_active && ++f->invalid_trial >= f->cfg.block_events) {
++			leo_fb_rollback(f);
++			return LEO_FB_ABORT;
++		}
++		return LEO_FB_SKIP;
++	}
++	f->invalid_trial = 0;
++	leo_fb_block_add(&f->block, e);
++	if (f->block.count < f->cfg.block_events)
++		return LEO_FB_COLLECT;
++
++	if (!f->trial_active) {
++		f->baseline = f->block;
++		/* Explore BDP even when PRE reliably reaches its target. */
++		coord = 0;
++		positive = 1;
++		for (n = 0; !selected && n < 3; n++) {
++			coord = f->cursor;
++			f->cursor = (f->cursor + 1) % 3;
++			if (coord == 1 && (!f->cfg.recovery_enable ||
++			    f->baseline.m1_used * 2 < f->baseline.count))
++				continue;
++			positive = !!(f->direction_mask & (1U << coord));
++			lo = coord ? LEO_FB_RAMP_MIN : LEO_FB_BDP_MIN;
++			hi = coord ? LEO_FB_RAMP_MAX : LEO_FB_BDP_MAX;
++			if ((positive && f->value[coord] >= hi) ||
++			    (!positive && f->value[coord] <= lo))
++				positive = !positive;
++			selected = (positive && f->value[coord] < hi) ||
++				(!positive && f->value[coord] > lo);
++		}
++		memset(&f->block, 0, sizeof(f->block));
++		if (!selected) {
++			f->decision_reason = 64;
++			memset(&f->baseline, 0, sizeof(f->baseline));
++			return LEO_FB_BOUND;
++		}
++		value = f->value[coord];
++		/* Integer percent BDP: nearest point, at least one percentage point. */
++		step = (u32)leo_fb_div((u64)value * f->cfg.step_pct + 50, 100);
++		if (!step)
++			step = 1;
++		lo = coord ? LEO_FB_RAMP_MIN : LEO_FB_BDP_MIN;
++		hi = coord ? LEO_FB_RAMP_MAX : LEO_FB_BDP_MAX;
++		value = positive ? value + step : value - step;
++		f->trial_old = f->value[coord];
++		f->trial_coord = coord;
++		f->value[coord] = leo_fb_clamp(value, lo, hi);
++		f->trial_active = 1;
++		/* Reverse the next probe of this coordinate, including at bounds. */
++		if (positive)
++			f->direction_mask &= ~(1U << coord);
++		else
++			f->direction_mask |= 1U << coord;
++		return LEO_FB_TRIAL;
++	}
++
++	base_score = leo_fb_div(f->baseline.score, f->baseline.count);
++	trial_score = leo_fb_div(f->block.score, f->block.count);
++	base_gap = leo_fb_div(f->baseline.gap, f->baseline.count);
++	trial_gap = leo_fb_div(f->block.gap, f->block.count);
++	rb = leo_fb_div(f->baseline.ref_rate, f->baseline.count);
++	rt = leo_fb_div(f->block.ref_rate, f->block.count);
++	diff = rb > rt ? rb - rt : rt - rb;
++	if (diff > leo_fb_div(rb * 20, 100)) {
++		f->decision_reason = 16;
++		leo_fb_rollback(f);
++		return LEO_FB_DRIFT;
++	}
++	/* Bits: 1=no improvement, 2=margin, 4=PRE, 8=OFO, 16=rate drift. */
++	if (trial_score >= base_score)
++		f->decision_reason |= 1;
++	if (trial_score * 100 > base_score * (100 - f->cfg.min_gain_pct))
++		f->decision_reason |= 2;
++	if (f->block.pre_bad > f->baseline.pre_bad)
++		f->decision_reason |= 4;
++	if (trial_gap > base_gap + (base_gap / 5 > 10000 ? base_gap / 5 : 10000))
++		f->decision_reason |= 8;
++	if (!f->decision_reason) {
++		f->trial_active = 0;
++		f->invalid_trial = 0;
++		memset(&f->block, 0, sizeof(f->block));
++		memset(&f->baseline, 0, sizeof(f->baseline));
++		return LEO_FB_ACCEPT;
++	}
++	leo_fb_rollback(f);
++	return LEO_FB_REJECT;
++}
++#endif
+diff --git a/net/ipv4/tcp_redhat_feedback_impl.h b/net/ipv4/tcp_redhat_feedback_impl.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..65c2865f54b63a6c803f1c2ec55c740743f06f49
+--- /dev/null
++++ b/net/ipv4/tcp_redhat_feedback_impl.h
+@@ -0,0 +1,311 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Private implementation, included only from tcp_redhat.c. */
++#ifndef _TCP_REDHAT_FEEDBACK_IMPL_H
++#define _TCP_REDHAT_FEEDBACK_IMPL_H
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include "tcp_redhat_feedback_core.h"
++
++static unsigned int leo_feedback_mode = 0;
++static unsigned int leo_feedback_block_events = 3;
++static unsigned int leo_feedback_post_ms = 1500;
++static unsigned int leo_feedback_step_pct = 10;
++static unsigned int leo_feedback_min_gain_pct = 3;
++module_param_named(feedback_mode, leo_feedback_mode, uint, 0644);
++module_param_named(feedback_block_events, leo_feedback_block_events, uint, 0644);
++module_param_named(feedback_post_ms, leo_feedback_post_ms, uint, 0644);
++module_param_named(feedback_step_pct, leo_feedback_step_pct, uint, 0644);
++module_param_named(feedback_min_gain_pct, leo_feedback_min_gain_pct, uint, 0644);
++MODULE_PARM_DESC(feedback_mode, "0=original policy, 1=observe only, 2=per-socket event feedback");
++MODULE_PARM_DESC(feedback_block_events, "Valid events per baseline/trial block (2..8)");
++MODULE_PARM_DESC(feedback_post_ms, "Fixed post-H measurement horizon (500..3000 ms)");
++MODULE_PARM_DESC(feedback_step_pct, "One-coordinate trial step (1..50 percent)");
++MODULE_PARM_DESC(feedback_min_gain_pct, "Required mean-score improvement (0..30 percent)");
++
++static u64 leo_fb_signature(struct net *net)
++{
++	u64 x = 1469598103934665603ULL;
++#define LEO_FB_MIX(field) do { x ^= (u64)READ_ONCE(net->ipv4.field); \
++	x *= 1099511628211ULL; } while (0)
++	LEO_FB_MIX(sysctl_tcp_leo_rwnd_period_ms);
++	LEO_FB_MIX(sysctl_tcp_leo_rwnd_offset_ms);
++	LEO_FB_MIX(sysctl_tcp_leo_rwnd_min_segs);
++	LEO_FB_MIX(sysctl_tcp_leo_dynamic_bdp_factor);
++	LEO_FB_MIX(sysctl_tcp_leo_dynamic_recovery_enable);
++	LEO_FB_MIX(sysctl_tcp_leo_dynamic_pre_min_ms);
++	LEO_FB_MIX(sysctl_tcp_leo_dynamic_pre_max_ms);
++	LEO_FB_MIX(sysctl_tcp_leo_dynamic_drain_min_ms);
++	LEO_FB_MIX(sysctl_tcp_leo_dynamic_drain_max_ms);
++	LEO_FB_MIX(sysctl_tcp_leo_dynamic_prediction_guard_ms);
++	LEO_FB_MIX(sysctl_tcp_leo_dynamic_freeze_guard_ms);
++	LEO_FB_MIX(sysctl_tcp_leo_dynamic_outage_max_ms);
++	LEO_FB_MIX(sysctl_tcp_leo_dynamic_quickack_pkts);
++	LEO_FB_MIX(sysctl_tcp_leo_dynamic_sample_ms);
++	LEO_FB_MIX(sysctl_tcp_leo_dynamic_ewma_shift);
++#undef LEO_FB_MIX
++	return x;
++}
++
++static void leo_fb_sync(struct sock *sk)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_feedback_state *f = &tp->leo_state.feedback;
++	struct net *net = sock_net(sk);
++	struct leo_fb_config c = { 0 };
++
++	c.mode = min_t(u32, READ_ONCE(leo_feedback_mode), 2);
++	c.block_events = clamp_t(u32, READ_ONCE(leo_feedback_block_events), 2, 8);
++	c.post_ms = clamp_t(u32, READ_ONCE(leo_feedback_post_ms), 500, 3000);
++	c.step_pct = clamp_t(u32, READ_ONCE(leo_feedback_step_pct), 1, 50);
++	c.min_gain_pct = min_t(u32, READ_ONCE(leo_feedback_min_gain_pct), 30);
++	c.recovery_enable = !!READ_ONCE(net->ipv4.sysctl_tcp_leo_dynamic_recovery_enable);
++	c.initial_bdp_factor = READ_ONCE(net->ipv4.sysctl_tcp_leo_dynamic_bdp_factor);
++	c.signature = leo_fb_signature(net);
++	if (!f->initialized || memcmp(&c, &f->cfg, sizeof(c))) {
++		pr_info("LEO_FB_RESET sk=%p version=%u mode=%u block=%u post_ms=%u step_pct=%u min_gain_pct=%u initial_bdp_factor=%u discarded_event=%u\n",
++			sk, LEO_FB_VERSION, c.mode, c.block_events, c.post_ms,
++			c.step_pct, c.min_gain_pct, c.initial_bdp_factor,
++			f->initialized && f->event.active);
++		leo_fb_core_init(f, &c);
++		/* Finish the already frozen policy, but do not score it after a reset. */
++	}
++}
++
++static const char *leo_fb_action_name(enum leo_fb_action action)
++{
++	switch (action) {
++	case LEO_FB_COLLECT: return "collect";
++	case LEO_FB_OBSERVE: return "observe";
++	case LEO_FB_SKIP: return "skip";
++	case LEO_FB_TRIAL: return "trial";
++	case LEO_FB_ACCEPT: return "accept";
++	case LEO_FB_REJECT: return "reject";
++	case LEO_FB_DRIFT: return "drift_rollback";
++	case LEO_FB_ABORT: return "invalid_rollback";
++	case LEO_FB_BOUND: return "bound";
++	}
++	return "unknown";
++}
++
++static void leo_fb_finish(struct sock *sk)
++{
++	struct tcp_leo_feedback_state *f = &tcp_sk(sk)->leo_state.feedback;
++	struct leo_fb_event *e = &f->event;
++	u64 score = leo_fb_score(e);
++	u64 baseline_mean = f->baseline.count ?
++		leo_fb_div(f->baseline.score, f->baseline.count) : 0;
++	u64 candidate_mean = e->flags ? 0 :
++		leo_fb_div(f->block.score + score, f->block.count + 1);
++	u64 baseline_gap = f->baseline.count ?
++		leo_fb_div(f->baseline.gap, f->baseline.count) : 0;
++	u64 block_gap = e->flags ? 0 :
++		leo_fb_div(f->block.gap + e->gap_us, f->block.count + 1);
++	u64 baseline_ref = f->baseline.count ?
++		leo_fb_div(f->baseline.ref_rate, f->baseline.count) : 0;
++	u64 block_ref = e->flags ? 0 :
++		leo_fb_div(f->block.ref_rate + e->ref_rate, f->block.count + 1);
++	u32 base_bad = f->baseline.pre_bad;
++	u32 block_bad = f->block.pre_bad + (!e->flags && !!e->pre_excess);
++	u32 coord = f->trial_coord;
++	u32 old_value[3] = { f->value[0], f->value[1], f->value[2] };
++	u32 collected = f->block.count + !e->flags;
++	enum leo_fb_action action;
++
++	pr_info("LEO_FB_EVENT sk=%p event=%llu valid=%u flags=%u bdp_factor=%u ref_Bps=%llu pre_us=%llu post_us=%u pre_deficit_us=%llu post_deficit_us=%llu gap_us=%llu zero_us=%llu score_us=%llu pre_bytes=%llu post_bytes=%llu pre_remaining=%u floor=%u pre_excess=%u last_pre_wire=%u pre_late_us=%llu release_us=%llu timeout=%u applied_m1_us=%u applied_m2_us=%u finish_late_us=%llu\n",
++		sk, (unsigned long long)e->id, !e->flags, e->flags, e->used_value[0],
++		(unsigned long long)e->ref_rate,
++		(unsigned long long)(e->h_us - e->start_us), f->cfg.post_ms * 1000,
++		(unsigned long long)e->pre_deficit_us,
++		(unsigned long long)e->post_deficit_us,
++		(unsigned long long)e->gap_us, (unsigned long long)e->post_zero_us,
++		(unsigned long long)score, (unsigned long long)e->pre_bytes,
++		(unsigned long long)e->post_bytes, e->pre_remaining, e->floor,
++		e->pre_excess, e->last_pre_wire,
++		(unsigned long long)e->pre_late_us,
++		(unsigned long long)e->release_post_us, e->timed_out,
++		e->used_m1_us, e->used_m2_us,
++		(unsigned long long)e->finish_late_us);
++	action = leo_fb_core_feedback(f);
++	if (action == LEO_FB_TRIAL) {
++		coord = f->trial_coord;
++		baseline_mean = leo_fb_div(f->baseline.score, f->baseline.count);
++		baseline_gap = leo_fb_div(f->baseline.gap, f->baseline.count);
++		baseline_ref = leo_fb_div(f->baseline.ref_rate, f->baseline.count);
++		base_bad = f->baseline.pre_bad;
++	}
++	pr_info("LEO_FB_DECISION sk=%p event=%llu action=%s coord=%u collected=%u baseline_mean_us=%llu block_mean_us=%llu old_bdp_factor=%u old_m1=%u old_m2=%u next_bdp_factor=%u next_m1=%u next_m2=%u trial_active=%u reason_mask=%u baseline_gap_us=%llu block_gap_us=%llu baseline_pre_bad=%u block_pre_bad=%u baseline_ref_Bps=%llu block_ref_Bps=%llu\n",
++		sk, (unsigned long long)e->id, leo_fb_action_name(action), coord,
++		collected, (unsigned long long)baseline_mean,
++		(unsigned long long)candidate_mean, old_value[0], old_value[1],
++		old_value[2], f->value[0], f->value[1], f->value[2], f->trial_active,
++		f->decision_reason, (unsigned long long)baseline_gap,
++		(unsigned long long)block_gap, base_bad, block_bad,
++		(unsigned long long)baseline_ref, (unsigned long long)block_ref);
++}
++
++static void leo_fb_normal_sample(struct sock *sk, u64 now)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_dynamic_state *st = &tp->leo_state;
++	struct tcp_leo_feedback_state *f = &st->feedback;
++	u64 dt;
++	u32 delta;
++
++	if (st->current_phase != TCP_LEO_NORMAL || st->frozen) {
++		f->normal_running = 0;
++		return;
++	}
++	if (!f->normal_running) {
++		f->normal_start_us = now;
++		f->normal_start_seq = READ_ONCE(tp->rcv_nxt);
++		f->normal_running = 1;
++		return;
++	}
++	dt = now - f->normal_start_us;
++	if (dt < LEO_FB_BASELINE_US)
++		return;
++	delta = (u32)(READ_ONCE(tp->rcv_nxt) - f->normal_start_seq);
++	f->normal_rate = delta <= 0x7fffffffU ?
++		leo_fb_div((u64)delta * 1000000, dt) : 0;
++	f->normal_last_good_us = now;
++	f->normal_start_us = now;
++	f->normal_start_seq = READ_ONCE(tp->rcv_nxt);
++}
++
++static void leo_fb_observe(struct sock *sk, u64 now)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_feedback_state *f = &tp->leo_state.feedback;
++
++	if (!f->initialized || !f->cfg.mode)
++		return;
++	if (leo_fb_core_tick(f, now, READ_ONCE(tp->rcv_nxt),
++			     !RB_EMPTY_ROOT(&tp->out_of_order_queue)))
++		leo_fb_finish(sk);
++	leo_fb_normal_sample(sk, now);
++}
++
++void tcp_leo_feedback_rx(struct sock *sk)
++{
++	if (!tcp_leo_dynamic_active(sk) || !tcp_sk(sk)->leo_state.initialized)
++		return;
++	leo_fb_observe(sk, leo_now_mono_us());
++}
++
++/* Called only after tcp_leo_finalize_window(), before tp->rcv_wnd assignment. */
++void tcp_leo_feedback_window(struct sock *sk, u32 advertised_win)
++{
++	struct tcp_leo_dynamic_state *st = &tcp_sk(sk)->leo_state;
++	struct leo_fb_event *e = &st->feedback.event;
++
++	if (st->feedback.cfg.mode && e->active &&
++	    st->current_phase == TCP_LEO_PRE_HANDOVER) {
++		e->last_pre_wire = advertised_win;
++		e->pre_seen = 1;
++	}
++}
++
++static u32 leo_fb_ramp_duration(struct sock *sk, u32 original, u32 coord)
++{
++	struct tcp_leo_feedback_state *f = &tcp_sk(sk)->leo_state.feedback;
++
++	if (!original || !f->initialized || f->cfg.mode != 2)
++		return original;
++	return (u32)min_t(u64,
++		max_t(u64, 1, leo_fb_div((u64)original * f->value[coord], 1000)),
++		U32_MAX / 2);
++}
++
++static void leo_fb_snapshot(struct sock *sk)
++{
++	struct tcp_leo_feedback_state *f = &tcp_sk(sk)->leo_state.feedback;
++	u32 i;
++
++	for (i = 0; i < 3; i++)
++		f->frozen_value[i] = f->value[i];
++	f->snapshot_valid = 1;
++}
++
++static void leo_fb_on_phase(struct sock *sk, enum tcp_leo_phase old_phase,
++		enum tcp_leo_phase phase, u64 real, u64 mono, u32 normal_win)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_dynamic_state *st = &tp->leo_state;
++	struct tcp_leo_feedback_state *f = &st->feedback;
++	struct leo_fb_event *e = &f->event;
++	u64 until_h, h, boundary, drift, real_elapsed, mono_elapsed;
++	u32 remaining, tolerance;
++
++	if (!f->cfg.mode || !f->snapshot_valid)
++		return;
++	if (phase == TCP_LEO_PRE_HANDOVER && old_phase != phase) {
++		if (e->active) {
++			e->active = 0;
++			e->flags |= LEO_FB_BAD_OVERLAP;
++			leo_fb_finish(sk);
++		}
++		until_h = (u64)READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_leo_rwnd_period_ms) *
++			1000 - leo_period_position_us(sock_net(sk), real);
++		h = mono + until_h;
++		boundary = h - min_t(u64, until_h, (u64)st->frozen_rtt_half_us +
++			st->frozen_drain_us + st->frozen_prediction_guard_us);
++		leo_fb_core_begin(f, mono, h, real + until_h, st->frozen_period_id + 1,
++			st->frozen_recv_rate_Bps, READ_ONCE(tp->rcv_nxt),
++			!RB_EMPTY_ROOT(&tp->out_of_order_queue), st->frozen_min_rwnd,
++			tcp_receive_window(tp), boundary);
++		e->used_value[0] = f->frozen_value[0];
++		e->used_value[1] = f->frozen_value[1];
++		e->used_value[2] = f->frozen_value[2];
++		e->used_pre_us = st->frozen_pre_us;
++		e->used_m1_us = st->frozen_bdp_recovery_us;
++		e->used_m2_us = st->frozen_normal_restore_us;
++		if (!f->normal_last_good_us ||
++		    mono - f->normal_last_good_us > LEO_FB_BASELINE_MAX_AGE_US ||
++		    f->normal_rate < leo_fb_div(e->ref_rate * 70, 100) ||
++		    f->normal_rate > leo_fb_div(e->ref_rate * 130, 100))
++			e->flags |= LEO_FB_BAD_BASELINE;
++		pr_info("LEO_FB_START sk=%p event=%llu h_real_us=%llu ref_Bps=%llu normal_Bps=%llu flags=%u effective_bdp_factor=%u gain_m1=%u gain_m2=%u pre_us=%u m1_us=%u m2_us=%u floor=%u recovery_enable=%u initial_bdp_factor=%u rtt_us=%u base_rtt_us=%u\n",
++			sk, (unsigned long long)e->id, (unsigned long long)e->h_real_us,
++			(unsigned long long)e->ref_rate, (unsigned long long)f->normal_rate,
++			e->flags, e->used_value[0], e->used_value[1], e->used_value[2],
++			e->used_pre_us, e->used_m1_us, e->used_m2_us, e->floor,
++			f->cfg.recovery_enable,
++			f->cfg.initial_bdp_factor,
++			st->frozen_rtt_us, st->frozen_bdp_rtt_us);
++	}
++	if (!e->active)
++		return;
++	/* Both elapsed values have the same origin; unsigned subtraction is safe
++	 * here because each clock is later than the PRE-start snapshot. */
++	real_elapsed = real - (e->h_real_us - (e->h_us - e->start_us));
++	mono_elapsed = mono - e->start_us;
++	drift = real_elapsed > mono_elapsed ? real_elapsed - mono_elapsed :
++		mono_elapsed - real_elapsed;
++	if (drift > LEO_FB_BIN_US)
++		e->flags |= LEO_FB_BAD_CLOCK;
++	if (normal_win < e->floor ||
++	    (e->start_window && normal_win < e->start_window / 2))
++		e->flags |= LEO_FB_BAD_BUFFER;
++	if (old_phase == TCP_LEO_PRE_HANDOVER && phase != old_phase && !e->pre_checked) {
++		remaining = tcp_receive_window(tp);
++		tolerance = max_t(u32, e->floor / 20, 1U << tp->rx_opt.rcv_wscale);
++		e->pre_remaining = remaining;
++		e->pre_excess = remaining > e->floor && remaining - e->floor > tolerance ?
++			remaining - e->floor : 0;
++		e->pre_late_us = mono > e->pre_boundary_us ? mono - e->pre_boundary_us : 0;
++		e->pre_checked = 1;
++		if (!e->pre_seen || e->pre_late_us > LEO_FB_BIN_US)
++			e->flags |= LEO_FB_BAD_PRE_END;
++	}
++	if (st->recovery_started && !e->released) {
++		e->released = 1;
++		e->used_m1_us = st->frozen_bdp_recovery_us;
++		e->used_m2_us = st->frozen_normal_restore_us;
++		e->timed_out = !st->post_handover_data_seen;
++		e->release_post_us = st->recovery_start_mono_us > e->h_us ?
++			st->recovery_start_mono_us - e->h_us : 0;
++		if (e->timed_out)
++			e->flags |= LEO_FB_BAD_TIMEOUT;
++	}
++}
++#endif
+diff --git a/net/ipv4/tcp_redhat_zero_core.h b/net/ipv4/tcp_redhat_zero_core.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b348df5da8cc346e7f5bad4252f8a437a17478ef
+--- /dev/null
++++ b/net/ipv4/tcp_redhat_zero_core.h
+@@ -0,0 +1,156 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _TCP_REDHAT_ZERO_CORE_H
++#define _TCP_REDHAT_ZERO_CORE_H
++/* Small pure helpers, also used by the executable timing/credit tests. */
++static inline u32 leo_zero_bootstrap(u32 bdp, u32 mss, u32 scale)
++{
++	u64 w = min_t(u64, bdp, (u64)mss * 4);
++	u64 aligned = w ? ((w + scale - 1) / scale) * scale : 0;
++	return (u32)min_t(u64, aligned, bdp);
++}
++
++static inline u32 leo_zero_ramp(u32 start, u32 end, u64 elapsed, u32 duration)
++{
++	if (!duration || end <= start)
++		return end;
++	return start + (u32)div64_u64((u64)(end - start) *
++		min_t(u64, elapsed, duration), duration);
++}
++
++static inline u32 leo_zero_recovery_window(u32 start, u32 bdp, u32 normal,
++					 u64 elapsed, u32 first, u32 second)
++{
++	u32 w;
++	if (elapsed < first)
++		w = leo_zero_ramp(start, max_t(u32, start, bdp), elapsed, first);
++	else
++		w = leo_zero_ramp(min_t(u32, max_t(u32, start, bdp), normal),
++				 normal, elapsed - first, second);
++	return min_t(u32, normal, w);
++}
++/* Independent opt-ins for the Zero path, frozen at PRE. */
++#define LEO_Z_PROBE 1U
++#define LEO_Z_COST  2U
++#define LEO_Z_DRAIN 4U
++#define LEO_Z_NEAR  8U
++#define LEO_Z_LATE  1U /* credit above the probe size at OUTAGE */
++#define LEO_Z_IDLE  2U /* no probe confirmation at fallback */
++#define LEO_Z_FAST  8U /* delivered above PRE snapshot */
++#define LEO_Z_GAP   4U /* stalled ACK progress or an OFO gap */
++
++/* PRE can replenish only ahead of a linear depletion schedule. Bound
++ * cumulative extra credit by BDP/8. Stop replenishing half an RTT before
++ * OUTAGE. Use actual rcv_nxt progress, including bytes in coalesced SKBs.
++ */
++static inline u32 leo_trial_hold(struct tcp_leo_zero_state *z, u64 now,
++				 u32 nxt, u32 left)
++{
++	struct leo_zero_trial *a = &z->trial;
++	u64 cutoff = z->outage_mono_us;
++	u32 used = nxt - a->entry_seq;
++	u32 extra = used + left - z->start_credit;
++	u32 budget = z->bdp_wnd / 8;
++	u32 target = left;
++
++	if ((a->flags & LEO_Z_DRAIN) && !a->near_active && cutoff > a->rtt / 2 &&
++	    now < cutoff - a->rtt / 2 && extra < budget) {
++		u32 span, want;
++
++		cutoff -= a->rtt / 2;
++		span = min_t(u64, cutoff - a->entry_us, U32_MAX);
++		want = z->start_credit - leo_zero_ramp(0, z->start_credit,
++						      now - a->entry_us, span);
++		if (want > left)
++			target += min_t(u32, want - left, budget - extra);
++	}
++	/* A moving 1-MSS floor with at most four MSS beyond the last
++	 * drain edge. Once exhausted, hold the edge until the probe. */
++	if ((a->flags & LEO_Z_NEAR) && target < a->mss) {
++		u32 spent;
++
++		if (!a->near_active) {
++			a->near_active = true;
++			a->near_seq = nxt;
++		}
++		spent = nxt - a->near_seq;
++		if (spent < 4 * a->mss)
++			target = max_t(u32, target,
++				min_t(u32, a->mss, 4 * a->mss - spent));
++	}
++	return target;
++}
++
++/* One fixed probe right edge, never a replenishing probe window.
++ * Confirm only when cumulative progress exceeds all previously granted
++ * credit. Old in-flight data and out-of-order arrivals cannot unlock it. */
++static inline bool leo_trial_probe(struct tcp_leo_zero_state *z, u64 now,
++				    u32 nxt, u32 left, u32 normal, u32 *target)
++{
++	struct leo_zero_trial *a = &z->trial;
++	u32 used;
++
++	if (!a->probing && now >= a->probe_us && now < z->reopen_mono_us &&
++	    left < min_t(u32, normal, z->bootstrap_wnd)) {
++		a->probing = true;
++		a->probe_seq = nxt;
++		a->probe_bytes = left;
++	}
++	if (!a->probing)
++		return false;
++	used = nxt - a->probe_seq;
++	if (used > a->probe_bytes) {
++		a->confirmed = true;
++		return true;
++	}
++	*target = max_t(u32, left, z->bootstrap_wnd - used);
++	return false;
++}
++
++/* Slow the ramp by 50% during evidence of a gap or stalled delivery.
++ * A failed probe costs half an RTT. Total extension never exceeds 2 RTT.
++ * Even if the receiver is silent, timer ticks guarantee progress. */
++static inline u64 leo_trial_elapsed(struct tcp_leo_zero_state *z, u64 now,
++				     u32 nxt, bool gap)
++{
++	struct leo_zero_trial *a = &z->trial;
++	u64 elapsed = now - z->recovery_start_us;
++	u64 delta = now - a->last_us;
++	u64 limit = 2ULL * a->rtt;
++	u64 old = a->penalty_us;
++	u64 span = now - a->sample_us;
++
++	/* Compare cumulative advancement against 125% of the NORMAL rate.
++	 * This is a pressure signal, not a claim of packet loss. */
++	if (span >= clamp_t(u32, a->rtt / 4, 5000, 25000)) {
++		u64 rate = div64_u64((u64)(nxt - a->sample_seq) * 1000000, span);
++
++		a->fast = a->rate_Bps && rate > a->rate_Bps + a->rate_Bps / 4;
++		if (a->fast)
++			a->costs |= LEO_Z_FAST;
++		a->sample_seq = nxt;
++		a->sample_us = now;
++	}
++
++	if (nxt != a->last_seq) {
++		a->last_seq = nxt;
++		a->progress_us = now;
++	}
++	if (gap || now - a->progress_us >= a->rtt) {
++		a->costs |= LEO_Z_GAP;
++		a->penalty_us += delta / 2;
++	} else if (a->fast) {
++		a->penalty_us += delta / 2;
++	} else if (a->costs & LEO_Z_IDLE) {
++		/* Charge only the overlap with the first RTT. */
++		u64 prev = a->last_us - z->recovery_start_us;
++
++		if (prev < a->rtt)
++			a->penalty_us += min_t(u64, delta, a->rtt - prev) / 2;
++	}
++	a->last_us = now;
++	a->penalty_us = min_t(u64, limit, a->penalty_us);
++	z->finish_us += a->penalty_us - old;
++	z->retry_end_us += a->penalty_us - old;
++	return elapsed - min_t(u64, elapsed, a->penalty_us);
++}
++#endif
+diff --git a/net/ipv4/tcp_redhat_zero_impl.h b/net/ipv4/tcp_redhat_zero_impl.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d17a42719e2c37d830b39465d50829a2bc6a452d
+--- /dev/null
++++ b/net/ipv4/tcp_redhat_zero_impl.h
+@@ -0,0 +1,401 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _TCP_REDHAT_ZERO_IMPL_H
++#define _TCP_REDHAT_ZERO_IMPL_H
++/* Included at the END of tcp_redhat.c, after the ordinary controller. */
++#include <linux/jiffies.h>
++#include <linux/errno.h>
++#include <linux/moduleparam.h>
++#include <net/tcp_redhat_zero.h>
++#include "tcp_redhat_zero_core.h"
++
++#define LEO_ZERO_TICK_US 10000ULL
++#define LEO_ZERO_RETRY_US 1000000ULL
++#define LEO_ZERO_MIN_DATA (64U * 1024U)
++
++static bool leo_zero_enable;
++static unsigned int leo_zero_features;
++module_param_named(zero_features, leo_zero_features, uint, 0644);
++MODULE_PARM_DESC(zero_features, "Zero mode bits: 1 early probe, 2 cost feedback, 4 staged drain, 8 near-zero; 0 preserves H");
++static unsigned int leo_zero_reopen_ms = 100;
++module_param_named(zero_rwnd_enable, leo_zero_enable, bool, 0644);
++MODULE_PARM_DESC(zero_rwnd_enable, "Zero-credit experiment; requires feedback_mode=0 and dynamic RedHAT");
++
++static int leo_zero_set_reopen(const char *val, const struct kernel_param *kp)
++{
++	unsigned int n;
++	int err = kstrtouint(val, 0, &n);
++	if (err)
++		return err;
++	if (n > 3000)
++		return -ERANGE;
++	WRITE_ONCE(*(unsigned int *)kp->arg, n);
++	return 0;
++}
++static const struct kernel_param_ops leo_zero_reopen_ops = {
++	.set = leo_zero_set_reopen,
++	.get = param_get_uint,
++};
++module_param_cb(zero_reopen_ms, &leo_zero_reopen_ops, &leo_zero_reopen_ms, 0644);
++MODULE_PARM_DESC(zero_reopen_ms, "Open at predicted H + this many ms, 0..3000 (default 100); frozen per event");
++
++static bool leo_zero_requested(struct sock *sk)
++{
++	return READ_ONCE(leo_zero_enable) && !READ_ONCE(leo_feedback_mode) &&
++		sk->sk_state == TCP_ESTABLISHED && tcp_leo_dynamic_active(sk);
++}
++
++static void leo_zero_schedule(struct sock *sk, u64 deadline_us)
++{
++	struct tcp_leo_zero_state *z = &tcp_sk(sk)->leo_state.zero;
++	u64 now = leo_now_mono_us();
++	u64 delay = deadline_us > now ? deadline_us - now : 1;
++	unsigned long ticks = max_t(unsigned long, 1,
++		usecs_to_jiffies((unsigned int)min_t(u64, delay, U32_MAX)));
++	/* sk_reset_timer owns one socket reference per pending timer. */
++	if (z->ready && !z->stopped)
++		sk_reset_timer(sk, &z->timer, jiffies + ticks);
++}
++
++static void leo_zero_clear_event(struct sock *sk)
++{
++	struct tcp_leo_dynamic_state *st = &tcp_sk(sk)->leo_state;
++	struct tcp_leo_zero_state *z = &st->zero;
++	z->planned = z->started = z->released = z->finished = 0;
++	st->current_phase = TCP_LEO_NORMAL;
++	st->frozen = 0;
++}
++
++static void leo_zero_exit_if_needed(struct sock *sk)
++{
++	struct tcp_leo_zero_state *z = &tcp_sk(sk)->leo_state.zero;
++	if (!z->ready)
++		return;
++	if (z->started)
++		pr_info("LEO_ZERO_ABORT sk=%p h_real_us=%llu reason=mode_or_configuration\n",
++			sk, (unsigned long long)z->h_real_us);
++	if (z->planned || z->started) {
++		leo_zero_clear_event(sk);
++		sk_stop_timer(sk, &z->timer);
++	}
++}
++
++static u32 leo_zero_mss(struct sock *sk)
++{
++	u32 mss = READ_ONCE(inet_csk(sk)->icsk_ack.rcv_mss);
++	if (!mss)
++		mss = READ_ONCE(tcp_sk(sk)->advmss);
++	return mss ? mss : TCP_MSS_DEFAULT;
++}
++
++static bool leo_zero_plan(struct sock *sk, u32 normal, u64 real, u64 mono)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_dynamic_state *st = &tp->leo_state;
++	struct tcp_leo_zero_state *z = &st->zero;
++	struct net *net = sock_net(sk);
++	u64 period = (u64)READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_period_ms) * 1000;
++	u64 rate, until, drain, lead, bdp;
++	u32 rtt, base, lower, upper, credit;
++	u32 delay = READ_ONCE(leo_zero_reopen_ms);
++	u32 flags = READ_ONCE(leo_zero_features) & 15U;
++
++	if (!period || (u64)delay * 1000 >= period / 2)
++		return false;
++	rtt = max_t(u32, 1, st->rtt_us ? st->rtt_us : leo_read_receiver_rtt_us(sk));
++	base = st->rtt_baseline_us ? st->rtt_baseline_us : rtt;
++	rate = st->recv_rate_Bps_ewma ? st->recv_rate_Bps_ewma : leo_fallback_rate_Bps(net);
++	rate = max_t(u64, rate, 1);
++	credit = max_t(u32, normal, tcp_receive_window(tp));
++	lower = max_t(u32, 1, READ_ONCE(net->ipv4.sysctl_tcp_leo_dynamic_pre_min_ms));
++	upper = max_t(u32, 1, READ_ONCE(net->ipv4.sysctl_tcp_leo_dynamic_pre_max_ms));
++	if (lower > upper)
++		swap(lower, upper);
++	/* Hold the edge immediately, not a linear moving-window ramp. Include
++	 * half a NORMAL RTT for the final credit/ACK tail, separate from lead.
++	 */
++	drain = div64_u64((u64)credit * 1000000 + rate - 1, rate) + rtt / 2;
++	drain = clamp_t(u64, drain, (u64)lower * 1000, (u64)upper * 1000);
++	lead = (u64)rtt / 2 + leo_prediction_guard_us(net);
++	/* Leave time for NORMAL and avoid crossing the next event. */
++	if (drain + lead + (u64)delay * 1000 +
++	    ((flags & LEO_Z_COST) ? 6ULL : 4ULL) * rtt >= period)
++		return false;
++	until = period - leo_period_position_us(net, real);
++	z->h_real_us = real + until;
++	z->h_mono_us = mono + until;
++	z->outage_mono_us = z->h_mono_us > lead ? z->h_mono_us - lead : 0;
++	z->pre_mono_us = z->outage_mono_us > drain ? z->outage_mono_us - drain : 0;
++	z->reopen_mono_us = z->h_mono_us + (u64)delay * 1000;
++	z->period_ms = READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_period_ms);
++	z->offset_ms = READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_offset_ms);
++	z->reopen_ms = delay;
++	bdp = mul_u64_u32_div(rate, base, 1000000);
++	bdp = max_t(u64, bdp, 4ULL * leo_zero_mss(sk));
++	bdp = ALIGN(bdp, (u64)(1U << tp->rx_opt.rcv_wscale));
++	z->bdp_wnd = (u32)min_t(u64, bdp, U32_MAX);
++	z->bootstrap_wnd = leo_zero_bootstrap(z->bdp_wnd,
++		leo_zero_mss(sk), 1U << tp->rx_opt.rcv_wscale);
++	z->recovery_enable = !!READ_ONCE(net->ipv4.sysctl_tcp_leo_dynamic_recovery_enable);
++	z->first_us = z->recovery_enable ? leo_normal_restore_us(rtt) : 0;
++	z->second_us = leo_normal_restore_us(rtt);
++	z->trial.flags = flags;
++	z->planned = 1;
++	return true;
++}
++
++static u32 leo_zero_target(struct sock *sk, u32 normal, u64 real, u64 mono)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_dynamic_state *st = &tp->leo_state;
++	struct tcp_leo_zero_state *z = &st->zero;
++	struct net *net = sock_net(sk);
++	u64 next, elapsed;
++	u32 remaining = tcp_receive_window(tp);
++	struct leo_zero_trial *a = &z->trial;
++	bool early = false;
++	u32 target;
++	enum tcp_leo_phase phase;
++	z->normal_limit = normal;
++
++	/* Avoid controlling iperf's small control sockets. */
++	if (!z->ready || READ_ONCE(tp->bytes_received) < LEO_ZERO_MIN_DATA)
++		return normal;
++	z->stopped = 0;
++	if (z->planned &&
++	    (z->period_ms != READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_period_ms) ||
++	     z->offset_ms != READ_ONCE(net->ipv4.sysctl_tcp_leo_rwnd_offset_ms)))
++		leo_zero_exit_if_needed(sk);
++	if (!z->started) {
++		/* Re-estimate while NORMAL, then freeze at PRE entry. */
++		leo_update_measurements(sk, normal, mono, TCP_LEO_NORMAL);
++		if (!leo_zero_plan(sk, normal, real, mono)) {
++			leo_zero_exit_if_needed(sk);
++			pr_warn_ratelimited("LEO_ZERO_SKIP sk=%p reason=period_or_timing_limits\n", sk);
++			return normal;
++		}
++		if (mono < z->pre_mono_us) {
++			leo_zero_schedule(sk, z->pre_mono_us);
++			return normal;
++		}
++		z->started = 1;
++		z->released = z->finished = z->zero_seen = z->resume_seen = 0;
++		z->h_logged = z->outage_logged = z->pre_fail = 0;
++		z->first_zero_us = 0;
++		z->first_open_us = 0;
++		z->wire_open_logged = 0;
++		z->start_credit = remaining;
++		*a = (struct leo_zero_trial){ .flags = a->flags };
++		a->entry_us = mono;
++		a->rate_Bps = st->recv_rate_Bps_ewma;
++		a->entry_seq = tp->rcv_nxt;
++		a->mss = leo_zero_mss(sk);
++		a->rtt = max_t(u32, 1, z->second_us / 2);
++		a->probe_us = z->h_mono_us + 25000;
++		if (a->flags)
++			pr_info("LEO_ZERO_TRIAL sk=%p flags=%u rtt_us=%u mss=%u\n",
++				sk, a->flags, a->rtt, a->mss);
++		z->last_wire = tp->rcv_wnd;
++		st->frozen = 0; /* keep ordinary cross-event feedback disabled */
++		pr_info("LEO_ZERO_START sk=%p h_real_us=%llu pre_lead_us=%llu reopen_ms=%u credit=%u bdp=%u bootstrap=%u m1_us=%u m2_us=%u\n",
++			sk, (unsigned long long)z->h_real_us,
++			(unsigned long long)(z->h_mono_us - mono), z->reopen_ms,
++			remaining, z->bdp_wnd, z->bootstrap_wnd, z->first_us, z->second_us);
++	}
++
++	if (!z->outage_logged && mono >= z->outage_mono_us) {
++		z->outage_logged = 1;
++		z->outage_credit = remaining;
++		z->pre_fail = remaining != 0;
++		if ((a->flags & LEO_Z_COST) && remaining > z->bootstrap_wnd) {
++			a->costs |= LEO_Z_LATE;
++			a->probe_us += 25000;
++		}
++		pr_info("LEO_ZERO_OUTAGE sk=%p h_real_us=%llu remaining=%u pre_zero=%u\n",
++			sk, (unsigned long long)z->h_real_us, remaining, !remaining);
++	}
++	if (!z->h_logged && mono >= z->h_mono_us) {
++		u64 id = leo_period_id(net, z->h_real_us);
++		if (id)
++			leo_maybe_arm_post_handover_quickack(sk, id - 1, id);
++		z->h_logged = 1;
++		z->h_credit = remaining;
++		pr_info("LEO_ZERO_H sk=%p h_real_us=%llu remaining=%u zero_seen=%u\n",
++			sk, (unsigned long long)z->h_real_us, remaining, z->zero_seen);
++	}
++	target = remaining;
++	if (!z->released && (a->flags & LEO_Z_PROBE)) {
++		bool pending = a->probing;
++
++		early = leo_trial_probe(z, mono, tp->rcv_nxt, remaining,
++					normal, &target);
++		if (pending != a->probing)
++			pr_info("LEO_ZERO_PROBE sk=%p post_h_us=%llu old=%u target=%u costs=%u\n",
++				sk, (unsigned long long)(mono - z->h_mono_us),
++				remaining, target, a->costs);
++	}
++	if (!z->released && !early && mono < z->reopen_mono_us) {
++		phase = mono < z->outage_mono_us ? TCP_LEO_PRE_HANDOVER : TCP_LEO_OUTAGE;
++		if (!a->probing && a->flags)
++			target = leo_trial_hold(z, mono, tp->rcv_nxt, remaining);
++		next = z->reopen_mono_us;
++		if ((a->flags & LEO_Z_PROBE) && mono < a->probe_us)
++			next = min_t(u64, next, a->probe_us);
++		if (mono < z->outage_mono_us)
++			next = min_t(u64, next, z->outage_mono_us);
++		else if (mono < z->h_mono_us)
++			next = min_t(u64, next, z->h_mono_us);
++		/* Periodic ACKs continue PRE even when input becomes quiet. */
++		if (remaining)
++			next = min_t(u64, next, mono + LEO_ZERO_TICK_US);
++	} else {
++		if (!z->released) {
++			z->released = 1;
++			z->recovery_start_us = mono;
++			a->last_us = a->progress_us = mono;
++			a->last_seq = a->sample_seq = tp->rcv_nxt;
++			a->sample_us = mono;
++			if ((a->flags & LEO_Z_COST) && a->probing && !a->confirmed)
++				a->costs |= LEO_Z_IDLE;
++			z->finish_us = mono + z->first_us + z->second_us;
++			z->retry_end_us = z->finish_us + LEO_ZERO_RETRY_US;
++			z->start_wnd = max_t(u32, remaining, z->bootstrap_wnd);
++			pr_info("LEO_ZERO_OPEN sk=%p h_real_us=%llu post_h_us=%llu early=%u late_us=%llu remaining=%u zero_seen=%u pre_fail=%u\n",
++				sk, (unsigned long long)z->h_real_us,
++				(unsigned long long)(mono - z->h_mono_us),
++				a->confirmed, (unsigned long long)(mono > z->reopen_mono_us ?
++					mono - z->reopen_mono_us : 0),
++				remaining, z->zero_seen, z->pre_fail);
++		}
++		elapsed = mono - z->recovery_start_us;
++		if ((a->flags & LEO_Z_COST) && !z->finished)
++			elapsed = leo_trial_elapsed(z, mono, tp->rcv_nxt,
++					!RB_EMPTY_ROOT(&tp->out_of_order_queue));
++		phase = mono < z->finish_us ? TCP_LEO_RECOVERY : TCP_LEO_NORMAL;
++		target = phase == TCP_LEO_NORMAL ? normal :
++			leo_zero_recovery_window(z->start_wnd, z->bdp_wnd,
++				normal, elapsed, z->first_us, z->second_us);
++		if (phase == TCP_LEO_NORMAL && !z->finished) {
++			z->finished = 1;
++			if (a->flags)
++				pr_info("LEO_ZERO_COST sk=%p costs=%u confirmed=%u penalty_us=%llu near=%u\n",
++					sk, a->costs, a->confirmed,
++					(unsigned long long)a->penalty_us, a->near_active);
++			pr_info("LEO_ZERO_DONE sk=%p h_real_us=%llu zero_seen=%u pre_fail=%u h_credit=%u resumed=%u\n",
++				sk, (unsigned long long)z->h_real_us, z->zero_seen,
++				z->pre_fail, z->h_credit, z->resume_seen);
++		}
++		if (phase == TCP_LEO_NORMAL &&
++		    (z->resume_seen || mono >= z->retry_end_us)) {
++			leo_zero_clear_event(sk);
++			/* Next packet or timer plans the next boundary. */
++			leo_zero_schedule(sk, mono + LEO_ZERO_TICK_US);
++			return normal;
++		}
++		next = mono + (phase == TCP_LEO_RECOVERY ? LEO_ZERO_TICK_US :
++			clamp_t(u64, st->rtt_baseline_us, 20000, 200000));
++		if (phase == TCP_LEO_RECOVERY)
++			next = min_t(u64, next, z->finish_us);
++		else
++			next = min_t(u64, next, z->retry_end_us);
++	}
++	st->current_phase = phase;
++	leo_update_measurements(sk, normal, mono, phase);
++	leo_zero_schedule(sk, next);
++	return min_t(u32, target, normal);
++}
++
++void tcp_leo_zero_window(struct sock *sk, u32 window)
++{
++	struct tcp_leo_zero_state *z = &tcp_sk(sk)->leo_state.zero;
++	u64 now;
++	if (!z->ready || !z->started)
++		return;
++	z->last_wire = window;
++	if (z->released && window && !z->wire_open_logged) {
++		z->wire_open_logged = 1;
++		z->first_open_us = leo_now_mono_us();
++		pr_info("LEO_ZERO_WIRE_OPEN sk=%p h_real_us=%llu post_h_us=%llu window=%u normal_win=%u\n",
++			sk, (unsigned long long)z->h_real_us,
++			(unsigned long long)(z->first_open_us - z->h_mono_us),
++			window, z->normal_limit);
++	}
++	if (!z->released && !window && !z->zero_seen) {
++		now = leo_now_mono_us();
++		z->zero_seen = 1;
++		z->first_zero_us = now;
++		pr_info("LEO_ZERO_ZERO sk=%p h_real_us=%llu before_h=%u distance_us=%llu normal_win=%u\n",
++			sk, (unsigned long long)z->h_real_us, now <= z->h_mono_us,
++			(unsigned long long)(now <= z->h_mono_us ?
++				z->h_mono_us - now : now - z->h_mono_us), z->normal_limit);
++	}
++}
++
++static void leo_zero_note_rx(struct sock *sk, u32 seq, u32 end_seq)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	struct tcp_leo_zero_state *z = &tp->leo_state.zero;
++	if (!z->ready || !z->started || !z->released || z->resume_seen ||
++	    !leo_zero_requested(sk) ||
++	    seq == end_seq || !leo_has_new_payload(tp, seq, end_seq))
++		return;
++	z->resume_seen = 1;
++	pr_info("LEO_ZERO_RX sk=%p h_real_us=%llu since_open_us=%llu\n",
++		sk, (unsigned long long)z->h_real_us,
++		(unsigned long long)(leo_now_mono_us() - z->recovery_start_us));
++}
++
++static void leo_zero_timer(struct timer_list *timer)
++{
++	struct tcp_leo_zero_state *z = from_timer(z, timer, timer);
++	struct sock *sk = z->sk;
++
++	bh_lock_sock(sk);
++	if (z->stopped || sock_flag(sk, SOCK_DEAD) || sk->sk_state != TCP_ESTABLISHED)
++		goto out;
++	if (sock_owned_by_user(sk)) {
++		/* Never race TCP process-context state. Retry one jiffy later. */
++		leo_zero_schedule(sk, leo_now_mono_us() + 1);
++		goto out;
++	}
++	if (!leo_zero_requested(sk)) {
++		bool was_started = z->started;
++		leo_zero_exit_if_needed(sk);
++		if (was_started)
++			tcp_send_ack(sk);
++		goto out;
++	}
++	/* This recomputes the target, finalizes the representable window, sends
++	 * its ACK, and schedules the next independent phase/ramp tick.
++	 */
++	tcp_send_ack(sk);
++	/* ACK allocation failure or the emergency NOMEM output path may return
++	 * before tcp_select_window(). Do not lose our only independent wakeup.
++	 */
++	if (!z->stopped && (z->planned || z->started) && !timer_pending(&z->timer))
++		leo_zero_schedule(sk, leo_now_mono_us() + LEO_ZERO_TICK_US);
++out:
++	bh_unlock_sock(sk);
++	sock_put(sk);
++}
++
++void tcp_leo_zero_timer_init(struct sock *sk)
++{
++	struct tcp_leo_zero_state *z = &tcp_sk(sk)->leo_state.zero;
++	/* TCP calls this for active sockets AND freshly cloned accepted sockets. */
++	tcp_leo_dynamic_init(sk);
++	memset(z, 0, sizeof(*z));
++	z->sk = sk;
++	timer_setup(&z->timer, leo_zero_timer, 0);
++	z->ready = 1;
++}
++
++void tcp_leo_zero_timer_stop(struct sock *sk)
++{
++	struct tcp_leo_zero_state *z = &tcp_sk(sk)->leo_state.zero;
++	if (!z->ready)
++		return;
++	z->stopped = 1;
++	leo_zero_clear_event(sk);
++	sk_stop_timer(sk, &z->timer);
++}
++#endif
+diff --git a/net/ipv4/tcp_timer.c b/net/ipv4/tcp_timer.c
+index d1ad20ce1c8c7c013b8b0f26d71c0b0bc4800354..a0fb035ba1141a6e3e01c331f77635cf7369af77 100644
+--- a/net/ipv4/tcp_timer.c
++++ b/net/ipv4/tcp_timer.c
+@@ -22,6 +22,7 @@
+ #include <linux/module.h>
+ #include <linux/gfp.h>
+ #include <net/tcp.h>
++#include <net/tcp_redhat_zero.h>
+ 
+ static u32 tcp_clamp_rto_to_user_timeout(const struct sock *sk)
+ {
+@@ -863,4 +864,5 @@ void tcp_init_xmit_timers(struct sock *sk)
+ 	hrtimer_init(&tcp_sk(sk)->compressed_ack_timer, CLOCK_MONOTONIC,
+ 		     HRTIMER_MODE_REL_PINNED_SOFT);
+ 	tcp_sk(sk)->compressed_ack_timer.function = tcp_compressed_ack_kick;
++	tcp_leo_zero_timer_init(sk);
+ }

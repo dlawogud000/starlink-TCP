@@ -20,7 +20,6 @@
 #include <net/inet_connection_sock.h>
 #include <net/inet_timewait_sock.h>
 #include <uapi/linux/tcp.h>
-
 #include <net/tcp_redhat.h>
 
 static inline struct tcphdr *tcp_hdr(const struct sk_buff *skb)
@@ -337,15 +336,15 @@ struct tcp_sock {
 	} rcv_rtt_est;
 /* Receiver queue space */
 	struct {
-		int	space;
+		u32	space;
 		u32	seq;
 		u64	time;
 	} rcvq_space;
 	__cacheline_group_end(tcp_sock_write_rx);
 	/* End of Hot Path */
 
-    // for RedHAT
 	struct tcp_leo_dynamic_state leo_state;
+	u8 leo_post_ho_quickack;
 
 /*
  *	RFC793 variables by their proper names. This means you can

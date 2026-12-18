@@ -1757,6 +1757,22 @@ static struct ctl_table ipv4_net_table[] = {
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
 	},
+	{
+		.procname	= "tcp_leo_dynamic_bdp_factor",
+		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_bdp_factor,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+	},
+	{
+		.procname	= "tcp_leo_dynamic_quickack_pkts",
+		.data		= &init_net.ipv4.sysctl_tcp_leo_dynamic_quickack_pkts,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+	},
 	{ }
 };
 

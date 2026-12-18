@@ -296,5 +296,8 @@ struct netns_ipv4 {
 	int sysctl_tcp_leo_dynamic_recovery_enable;
 	int sysctl_tcp_leo_dynamic_recovery_min_ms;
 	int sysctl_tcp_leo_dynamic_recovery_max_ms;
+
+	int sysctl_tcp_leo_dynamic_bdp_factor;
+	int sysctl_tcp_leo_dynamic_quickack_pkts;
 };
 #endif

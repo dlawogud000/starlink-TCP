@@ -27,25 +27,93 @@ set -euo pipefail
 # ============================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BASE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+BASE_DIR="${BASE_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+PLAN_FILE="${PLAN_FILE:-}"
+DRY_RUN=0
+usage() {
+  cat <<'HELP'
+Usage: bash bin/run_auto_exp.sh [--plan FILE] [--dry-run]
+
+CCA is fixed for this invocation; configure the remote sender manually first.
+CC is passed to run_experiment.sh; it does not verify the remote sender's CCA.
+
+Plan format (pipe separated, one profile per line):
+  name|repetitions|modes|sysctl assignments
+  current|5|normal redhat|
+  # Add profiles with real keys supported by your kernel, e.g.:
+  # profile_b|10|redhat|net.ipv4.tcp_leo_YOUR_KEY=VALUE
+
+Modes: normal, redhat, or "normal redhat". A repetition runs each listed mode
+once, optionally in randomized order. Blank lines and # comment lines are ignored.
+Default round: baseline (normal), setting_g (C), setting_h (Zero F).
+Module parameters: feedback_mode=0..2, zero_rwnd_enable=Y|N, zero_reopen_ms=0..3000.
+Deploy the updated monitor and boot the half-RTT Zero kernel before running.
+Environment: BASE_DIR, CC, PAIR_RUNS, BETWEEN_RUN_SLEEP, BETWEEN_PROFILE_SLEEP,
+RANDOMIZE_PAIR_ORDER, MAX_ATTEMPT and the original monitor settings.
+--dry-run validates and prints the plan; it does not use sudo or change settings.
+HELP
+}
+while (($#)); do
+  case "$1" in
+    --plan) [[ $# -ge 2 ]] || { echo "--plan requires FILE" >&2; exit 2; }; PLAN_FILE="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+# Keep explicit environment overrides even when experiment.conf sets defaults.
+USER_CC="${CC-}"
+[[ -f "$BASE_DIR/config/experiment.conf" ]] || { echo "Missing experiment.conf" >&2; exit 2; }
 source "$BASE_DIR/config/experiment.conf"
+[[ -z "$USER_CC" ]] || CC="$USER_CC"
 
 # ------------------------------------------------------------
 # Experiment settings
 # ------------------------------------------------------------
-CC="${CC:-cubic}"
+CC="${CC:-bbr}"
 DIRECTION="${DIRECTION:-downlink}"
 FLOWS="${FLOWS:-2}"
 TRANSPORT="${TRANSPORT:-tcp}"
 
-PAIR_RUNS="${PAIR_RUNS:-2}"
+PAIR_RUNS="${PAIR_RUNS:-3}"
 BETWEEN_RUN_SLEEP="${BETWEEN_RUN_SLEEP:-30}"
+BETWEEN_PROFILE_SLEEP="${BETWEEN_PROFILE_SLEEP:-30}"
+# Override this multiline variable or use --plan. No guessed kernel keys are used.
+# To sweep parameters, replace this default with multiple lines or pass --plan.
+# Format: profile_name|repetitions|modes|space-separated key=value assignments
+# Example structure (replace YOUR_KEY with an existing integer sysctl first):
+# PROFILE_PLAN='baseline|10|normal|
+# setting_a|10|redhat|net.ipv4.tcp_leo_YOUR_KEY=100
+# setting_b|10|redhat|net.ipv4.tcp_leo_YOUR_KEY=150'
+# PROFILE_PLAN='baseline|'$PAIR_RUNS'|normal|
+# setting_a|'$PAIR_RUNS'|redhat|net.ipv4.tcp_leo_dynamic_recovery_enable=0 net.ipv4.tcp_leo_dynamic_bdp_factor=25
+# setting_b|'$PAIR_RUNS'|redhat|net.ipv4.tcp_leo_dynamic_recovery_enable=0 net.ipv4.tcp_leo_dynamic_bdp_factor=50
+# setting_c|'$PAIR_RUNS'|redhat|net.ipv4.tcp_leo_dynamic_recovery_enable=1 net.ipv4.tcp_leo_dynamic_bdp_factor=25
+# setting_d|'$PAIR_RUNS'|redhat|net.ipv4.tcp_leo_dynamic_recovery_enable=1 net.ipv4.tcp_leo_dynamic_bdp_factor=50'
+# G uses the ordinary C path. H uses the Zero path, which bypasses BDP factor.
+PROFILE_PLAN='baseline|'$PAIR_RUNS'|normal|feedback_mode=0 zero_rwnd_enable=N
+setting_g|'$PAIR_RUNS'|redhat|feedback_mode=0 zero_rwnd_enable=N net.ipv4.tcp_leo_dynamic_recovery_enable=1 net.ipv4.tcp_leo_dynamic_bdp_factor=25
+setting_h|'$PAIR_RUNS'|redhat|feedback_mode=0 zero_rwnd_enable=Y zero_reopen_ms=100 net.ipv4.tcp_leo_dynamic_recovery_enable=1'
+
+if [[ -n "$PLAN_FILE" ]]; then
+  [[ -r "$PLAN_FILE" ]] || { echo "Cannot read plan: $PLAN_FILE" >&2; exit 2; }
+  PROFILE_PLAN="$(cat "$PLAN_FILE")"
+fi
+SESSION_ID="$(date +%Y%m%d_%H%M%S)_$$_${RANDOM}"
+PROFILE_NAME="current"
+PROFILE_ASSIGNMENTS=""
+PROFILE_MODES="normal redhat"
+SESSION_DIR=""
+RESTORE_READY=0
+SUDO_KEEPALIVE_PID=""
+declare -a PLAN_NAMES=() PLAN_RUNS=() PLAN_MODES=() PLAN_SETTINGS=()
+declare -A ORIGINAL_SETTINGS=() ALL_PROFILE_KEYS=() PARAM_PATH=()
 
 GATEWAY_IP="${GATEWAY_IP:-192.168.1.1}"
 MAX_ATTEMPT="${MAX_ATTEMPT:-5}"
 
 MONITOR_SCRIPT="${MONITOR_SCRIPT:-$BASE_DIR/bin/redhat_monitor/redhat_auto_monitor.py}"
-MONITOR_WAIT_TIMEOUT="${MONITOR_WAIT_TIMEOUT:-360}"
+MONITOR_WAIT_TIMEOUT="${MONITOR_WAIT_TIMEOUT:-300}"
 MONITOR_READY_PATTERN="${MONITOR_READY_PATTERN:-ACTIVE_SLEEP}"
 
 # run_experiment.sh should create OUT_DIR almost immediately.
@@ -53,7 +121,7 @@ RESULT_DIR_WAIT_TIMEOUT="${RESULT_DIR_WAIT_TIMEOUT:-20}"
 
 # 1: random NORMAL/REDHAT order in each pair.
 # 0: fixed NORMAL -> REDHAT.
-RANDOMIZE_PAIR_ORDER="${RANDOMIZE_PAIR_ORDER:-0}"
+RANDOMIZE_PAIR_ORDER="${RANDOMIZE_PAIR_ORDER:-1}"
 
 # Monitor arguments common to both NORMAL and REDHAT.
 MONITOR_EXTRA_ARGS=(
@@ -64,7 +132,7 @@ MONITOR_EXTRA_ARGS=(
 # Staging is needed because the timestamped experiment directory does not exist
 # until run_experiment.sh starts.
 MONITOR_STAGE_ROOT="${MONITOR_STAGE_ROOT:-$BASE_DIR/tmp/redhat_monitor_stage}"
-mkdir -p "$MONITOR_STAGE_ROOT" "$BASE_DIR/tmp"
+
 
 # ------------------------------------------------------------
 # Runtime state
@@ -99,15 +167,73 @@ require_file "$BASE_DIR/config/experiment.conf"
 require_file "$BASE_DIR/bin/run_experiment.sh"
 require_file "$MONITOR_SCRIPT"
 
-sudo -v
-
-(
-  while true; do
-    sleep 60
-    sudo -n -v || exit
+# Parse all profiles before any network activity or sysctl write.
+trim() { local v="$1"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"; printf '%s' "$v"; }
+parse_plan() {
+  local line name count modes settings extra assignment key value mode seen line_no=0
+  declare -A names=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line_no=$((line_no + 1)); line="$(trim "${line%$'\r'}")"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "${line//[^|]/}" == '|||' ]] || { log "[ERROR] plan line $line_no needs 4 fields"; return 1; }
+    IFS='|' read -r name count modes settings <<< "$line"
+    name="$(trim "$name")"; count="$(trim "$count")"
+    modes="$(trim "$modes")"; settings="$(trim "$settings")"
+    [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ && -z "${names[$name]+x}" ]] || { log "[ERROR] invalid/duplicate profile: $name"; return 1; }
+    [[ "$count" =~ ^[1-9][0-9]*$ ]] || { log "[ERROR] repetitions must be a positive integer"; return 1; }
+    names[$name]=1; seen=" "
+    local -a mode_list=() assignments=()
+    read -r -a mode_list <<< "$modes"
+    ((${#mode_list[@]})) || { log "[ERROR] empty modes"; return 1; }
+    for mode in "${mode_list[@]}"; do
+      [[ "$mode" == normal || "$mode" == redhat ]] || { log "[ERROR] invalid mode: $mode"; return 1; }
+      [[ "$seen" != *" $mode "* ]] || { log "[ERROR] duplicate mode: $mode"; return 1; }
+      seen+="$mode "
+    done
+    local -A profile_keys=()
+    read -r -a assignments <<< "$settings"
+    for assignment in "${assignments[@]}"; do
+      if [[ ! "$assignment" =~ ^net\.ipv4\.tcp_leo_[a-zA-Z0-9_]+=-?[0-9]+$ &&
+            ! "$assignment" =~ ^feedback_mode=[012]$ &&
+            ! "$assignment" =~ ^zero_rwnd_enable=[YN]$ &&
+            ! "$assignment" =~ ^zero_reopen_ms=(0|[1-9][0-9]{0,2}|[12][0-9]{3}|3000)$ ]]; then
+        log "[ERROR] unsupported assignment: $assignment"; return 1
+      fi
+      key="${assignment%%=*}"; value="${assignment#*=}"
+      case "$key" in
+        net.ipv4.tcp_leo_rwnd_enable|net.ipv4.tcp_leo_dynamic_enable|net.ipv4.tcp_leo_rwnd_period_ms|net.ipv4.tcp_leo_rwnd_offset_ms)
+          log "[ERROR] $key is managed by the runner/detector"; return 1 ;;
+      esac
+      [[ -z "${profile_keys[$key]+x}" ]] || { log "[ERROR] duplicate key: $key"; return 1; }
+      profile_keys[$key]=1; ALL_PROFILE_KEYS[$key]=1
+    done
+    PLAN_NAMES+=("$name"); PLAN_RUNS+=("$count"); PLAN_MODES+=("$modes"); PLAN_SETTINGS+=("$settings")
+  done <<< "$PROFILE_PLAN"
+  ((${#PLAN_NAMES[@]})) || { log "[ERROR] empty plan"; return 1; }
+}
+print_plan() {
+  local i total=0 n
+  log "[PLAN] CCA=$CC (set/verify sender manually); session=$SESSION_ID"
+  for i in "${!PLAN_NAMES[@]}"; do
+    local -a modes=(); read -r -a modes <<< "${PLAN_MODES[$i]}"
+    n=$((${PLAN_RUNS[$i]} * ${#modes[@]})); total=$((total+n))
+    log "[PLAN] ${PLAN_NAMES[$i]}: repetitions=${PLAN_RUNS[$i]}, modes=${PLAN_MODES[$i]}, runs=$n, settings=${PLAN_SETTINGS[$i]:-(unchanged)}"
   done
-) &
-SUDO_KEEPALIVE_PID=$!
+  log "[PLAN] total=$total successful runs requested; failed attempts may add traffic"
+}
+parse_plan
+print_plan
+[[ "$MAX_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || { log "[ERROR] invalid MAX_ATTEMPT"; exit 2; }
+[[ "$RANDOMIZE_PAIR_ORDER" == 0 || "$RANDOMIZE_PAIR_ORDER" == 1 ]] || { log "[ERROR] invalid RANDOMIZE_PAIR_ORDER"; exit 2; }
+for delay in "$BETWEEN_RUN_SLEEP" "$BETWEEN_PROFILE_SLEEP"; do
+  [[ "$delay" =~ ^[0-9]+([.][0-9]+)?$ ]] || { log "[ERROR] invalid sleep duration"; exit 2; }
+done
+if ((DRY_RUN)); then exit 0; fi
+mkdir -p "$MONITOR_STAGE_ROOT" "$BASE_DIR/tmp"
+SESSION_DIR="$BASE_DIR/tmp/redhat_sessions/$SESSION_ID"
+mkdir -p "$SESSION_DIR"
+printf '%s\n' "$PROFILE_PLAN" > "$SESSION_DIR/plan.txt"
+printf 'timestamp\tprofile\trepetition\tmode\tattempt\tstatus\tresult_dir\n' > "$SESSION_DIR/runs.tsv"
 
 # ------------------------------------------------------------
 # Process handling
@@ -170,6 +296,8 @@ stop_watcher() {
 # LOG_ROOT and tmp happen to be on different filesystems.
 move_monitor_artifacts_into_result() {
   local result_dir="${1:-}"
+  local monitor_stage_dir=""
+  [[ -z "${MONITOR_CSV:-}" ]] || monitor_stage_dir="$(dirname "$MONITOR_CSV")"
 
   if [[ -z "$result_dir" || ! -d "$result_dir" ]]; then
     return 0
@@ -187,13 +315,7 @@ move_monitor_artifacts_into_result() {
 
   log "[ARTIFACT] monitor files -> $result_dir"
 
-    local monitor_stage_dir=""
-
-  if [[ -n "${MONITOR_CSV:-}" ]]; then
-    monitor_stage_dir="$(dirname "$MONITOR_CSV")"
-  fi
-
-  if [[ -n "$monitor_stage_dir" ]]; then
+  if [[ -n "$monitor_stage_dir" && "$monitor_stage_dir" != "$result_dir" ]]; then
     if [[ -f "$monitor_stage_dir/ping_1.1.1.1_interval.csv" ]]; then
       mv -f \
         "$monitor_stage_dir/ping_1.1.1.1_interval.csv" \
@@ -224,9 +346,7 @@ cleanup_after_run() {
 
   CURRENT_RESULT_DIR=""
 
-  if [[ -n "${SUDO_KEEPALIVE_PID:-}" ]]; then
-    kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
-  fi
+
 }
 
 cleanup_without_reload() {
@@ -243,9 +363,7 @@ cleanup_without_reload() {
 
   CURRENT_RESULT_DIR=""
  
-  if [[ -n "${SUDO_KEEPALIVE_PID:-}" ]]; then
-    kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
-  fi
+
 }
 
 on_exit() {
@@ -253,6 +371,17 @@ on_exit() {
   stop_current_experiment
   stop_monitor
   move_monitor_artifacts_into_result "${CURRENT_RESULT_DIR:-}"
+  if ((RESTORE_READY)); then
+    prepare_normal_kernel || true
+    local key
+    for key in "${!ORIGINAL_SETTINGS[@]}"; do
+      write_setting "$key" "${ORIGINAL_SETTINGS[$key]}" || log "[WARN] restore failed: $key"
+    done
+  fi
+  if [[ -n "${SUDO_KEEPALIVE_PID:-}" ]]; then
+    kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    wait "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+  fi
 }
 
 on_int() {
@@ -343,9 +472,8 @@ start_redhat_monitor() {
   local run_id="$2"
   local attempt="$3"
 
-  local stage_dir="$MONITOR_STAGE_ROOT/${run_id}_attempt${attempt}"
-  rm -rf "$stage_dir"
-  mkdir -p "$stage_dir"
+  local stage_dir
+  stage_dir="$(mktemp -d "$MONITOR_STAGE_ROOT/${run_id}_attempt${attempt}_XXXXXX")"
 
   MONITOR_STDOUT="$stage_dir/redhat_monitor.out"
   MONITOR_CSV="$stage_dir/redhat_monitor.csv"
@@ -445,6 +573,37 @@ read_sysctl() {
   sysctl -n "$1" 2>/dev/null
 }
 
+# Module parameters live in sysfs. Resolve the actual module name once per batch.
+resolve_parameters() {
+  local key
+  local -a paths
+  for key in feedback_mode zero_rwnd_enable zero_reopen_ms; do
+    [[ -n "${ALL_PROFILE_KEYS[$key]+x}" ]] || continue
+    paths=(/sys/module/*/parameters/"$key")
+    if (( ${#paths[@]} != 1 )) || [[ ! -f "${paths[0]}" ]]; then
+      log "[ERROR] missing or ambiguous module parameter: $key"
+      return 1
+    fi
+    PARAM_PATH[$key]="${paths[0]}"
+  done
+}
+
+read_setting() {
+  if [[ -n "${PARAM_PATH[$1]+x}" ]]; then
+    cat "${PARAM_PATH[$1]}"
+  else
+    read_sysctl "$1"
+  fi
+}
+
+write_setting() {
+  if [[ -n "${PARAM_PATH[$1]+x}" ]]; then
+    printf '%s\n' "$2" | sudo -n tee "${PARAM_PATH[$1]}" >/dev/null
+  else
+    sudo -n sysctl -w "$1=$2" >/dev/null
+  fi
+}
+
 prepare_normal_kernel() {
   sudo sysctl -w net.ipv4.tcp_leo_rwnd_enable=0 >/dev/null
   sudo sysctl -w net.ipv4.tcp_leo_dynamic_enable=0 >/dev/null
@@ -481,7 +640,8 @@ wait_for_result_dir() {
   local run_id="$1"
   local launch_epoch="$2"
   local deadline=$((SECONDS + RESULT_DIR_WAIT_TIMEOUT))
-  local log_base="$BASE_DIR/$LOG_ROOT"
+  local log_base="$LOG_ROOT"
+  [[ "$log_base" == /* ]] || log_base="$BASE_DIR/$log_base"
   local suffix="${TRANSPORT}_${CC}_${DIRECTION}_${FLOWS}flow_${run_id}"
 
   while (( SECONDS < deadline )); do
@@ -522,6 +682,36 @@ wait_for_result_dir() {
   return 1
 }
 
+
+apply_profile() {
+  local key assignment actual
+  # Unspecified keys start from the same baseline for every profile and retry.
+  for key in "${!ORIGINAL_SETTINGS[@]}"; do
+    write_setting "$key" "${ORIGINAL_SETTINGS[$key]}" || return 1
+  done
+  local -a settings=(); read -r -a settings <<< "$PROFILE_ASSIGNMENTS"
+  for assignment in "${settings[@]}"; do
+    write_setting "${assignment%%=*}" "${assignment#*=}" || return 1
+  done
+  verify_profile
+}
+verify_profile() {
+  local key actual expected assignment
+  local -A desired=()
+  for key in "${!ORIGINAL_SETTINGS[@]}"; do desired[$key]="${ORIGINAL_SETTINGS[$key]}"; done
+  local -a settings=(); read -r -a settings <<< "$PROFILE_ASSIGNMENTS"
+  for assignment in "${settings[@]}"; do desired[${assignment%%=*}]="${assignment#*=}"; done
+  for key in "${!desired[@]}"; do
+    actual="$(read_setting "$key")" || return 1
+    expected="${desired[$key]}"
+    [[ "$actual" == "$expected" ]] || { log "[ERROR] $key expected=$expected actual=$actual"; return 1; }
+  done
+}
+record_run() {
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(timestamp)" "$PROFILE_NAME" "$pair_no" "$mode" "$attempt" "$1" "${CURRENT_RESULT_DIR:-}" >> "$SESSION_DIR/runs.tsv"
+  if [[ -n "${CURRENT_RESULT_DIR:-}" ]]; then printf '%s\n' "$1" > "$CURRENT_RESULT_DIR/automation_status.txt"; fi
+}
+
 write_preflight() {
   local mode="$1"
   local run_id="$2"
@@ -529,6 +719,16 @@ write_preflight() {
 
   {
     echo "run_id=$run_id"
+    echo "session_id=$SESSION_ID"
+    echo "profile=$PROFILE_NAME"
+    echo "requested_assignments=$PROFILE_ASSIGNMENTS"
+    echo "kernel_release=$(uname -r)"
+    echo "monitor_script=$MONITOR_SCRIPT"
+    echo "monitor_sha256=$(sha256sum "$MONITOR_SCRIPT" | cut -d' ' -f1)"
+    echo "cca_label=$CC"
+    echo "sender_cca_verified_by_runner=no"
+    local key
+    for key in "${!ORIGINAL_SETTINGS[@]}"; do echo "$key=$(read_setting "$key")"; done
     echo "mode=$mode"
     echo "timestamp=$(timestamp)"
     echo "rwnd_enable=$(read_sysctl net.ipv4.tcp_leo_rwnd_enable)"
@@ -538,6 +738,9 @@ write_preflight() {
     echo "monitor_staging_csv=$MONITOR_CSV"
     echo "result_dir=$result_dir"
   } > "$result_dir/automation_preflight.txt"
+  # Include unmodified controller settings as well, for reproducible analysis.
+  sysctl -a 2>/dev/null | grep '^net.ipv4.tcp_leo_' \
+    > "$result_dir/automation_kernel_sysctl.txt" || true
 }
 
 # ------------------------------------------------------------
@@ -549,10 +752,12 @@ run_one() {
   local attempt=1
 
   while (( attempt <= MAX_ATTEMPT )); do
-    local run_id="${mode}_${pair_no}"
+    local run_id="${PROFILE_NAME}_${mode}_${pair_no}_attempt${attempt}"
     local flag_file="$BASE_DIR/tmp/health_fail_${run_id}.flag"
 
     CURRENT_RESULT_DIR=""
+    MONITOR_CSV=""
+    MONITOR_STDOUT=""
     rm -f "$flag_file"
 
     log "============================================================"
@@ -561,9 +766,15 @@ run_one() {
 
     # Every condition begins from known OFF state.
     prepare_normal_kernel
+    if ! apply_profile; then
+      log "[ERROR] cannot apply profile; aborting batch"
+      record_run profile_apply_failed
+      return 1
+    fi
 
     if ! health_check_once; then
       log "[WARN] pre-run health check failed"
+      record_run preflight_failed
       cleanup_after_run ""
       attempt=$((attempt + 1))
       continue
@@ -571,6 +782,7 @@ run_one() {
 
     if ! start_redhat_monitor "$mode" "$run_id" "$attempt"; then
       log "[WARN] monitor startup failed"
+      record_run monitor_start_failed
       cleanup_after_run ""
       attempt=$((attempt + 1))
       continue
@@ -578,13 +790,15 @@ run_one() {
 
     if ! wait_for_monitor_ready; then
       log "[WARN] monitor did not reach stable ACTIVE_SLEEP"
+      record_run monitor_timeout
       cleanup_after_run ""
       attempt=$((attempt + 1))
       continue
     fi
 
-    if ! validate_kernel_mode "$mode"; then
+    if ! validate_kernel_mode "$mode" || ! verify_profile; then
       log "[WARN] kernel state does not match requested mode=$mode"
+      record_run kernel_validation_failed
       cleanup_after_run ""
       attempt=$((attempt + 1))
       continue
@@ -604,6 +818,7 @@ run_one() {
     local result_dir
     if ! result_dir="$(wait_for_result_dir "$run_id" "$launch_epoch")"; then
       log "[ERROR] could not locate run_experiment OUT_DIR"
+      record_run result_directory_missing
       stop_current_experiment
       cleanup_after_run ""
       attempt=$((attempt + 1))
@@ -629,6 +844,7 @@ run_one() {
 
     if [[ -f "$flag_file" ]]; then
       log "[WARN] run failed by watcher: $(cat "$flag_file")"
+      record_run health_failed
       cleanup_after_run "$CURRENT_RESULT_DIR"
       attempt=$((attempt + 1))
       continue
@@ -636,11 +852,13 @@ run_one() {
 
     if [[ "$status" -eq 0 ]]; then
       log "[OK] $run_id"
+      record_run success
       cleanup_without_reload "$CURRENT_RESULT_DIR"
       return 0
     fi
 
     log "[WARN] run_experiment exited status=$status"
+      record_run transport_failed
     cleanup_after_run "$CURRENT_RESULT_DIR"
     attempt=$((attempt + 1))
   done
@@ -652,25 +870,68 @@ run_one() {
 # ------------------------------------------------------------
 # Experiment plan
 # ------------------------------------------------------------
-sudo sysctl -w net.ipv4.tcp_congestion_control="$CC"
-
-for ((pair=1; pair<=PAIR_RUNS; pair++)); do
-  if [[ "$RANDOMIZE_PAIR_ORDER" == "1" ]] && (( RANDOM % 2 )); then
-    ORDER=(normal redhat)
-  elif [[ "$RANDOMIZE_PAIR_ORDER" == "1" ]]; then
-    ORDER=(redhat normal)
-  else
-    ORDER=(normal redhat)
-  fi
-
-  log "[PAIR] $pair/$PAIR_RUNS order=${ORDER[*]}"
-
-  for mode in "${ORDER[@]}"; do
-    run_one "$mode" "$pair"
-
-    log "[SLEEP] ${BETWEEN_RUN_SLEEP}s before next condition"
-    sleep "$BETWEEN_RUN_SLEEP"
+# sudo lifetime spans the entire batch, including retries and profile changes.
+sudo -v
+(
+  while true; do
+    sleep 60
+    sudo -n -v || exit
   done
+) &
+SUDO_KEEPALIVE_PID=$!
+
+# Read every requested key before any mutation: fail early on unsupported kernels.
+resolve_parameters
+for key in "${!ALL_PROFILE_KEYS[@]}"; do
+  if ! value="$(read_setting "$key")"; then
+    log "[ERROR] unsupported setting: $key"; exit 2
+  fi
+  ORIGINAL_SETTINGS[$key]="$value"
+done
+RESTORE_READY=1
+log "[NOTE] Remote sender must already use $CC; this runner does not change/verify it."
+log "[SESSION] $SESSION_DIR"
+# CCA is passed unchanged to run_experiment.sh. Do not change receiver global CCA.
+# 설정별 반복 횟수 중 최대값
+max_rounds=0
+for repetitions in "${PLAN_RUNS[@]}"; do
+  if (( repetitions > max_rounds )); then
+    max_rounds="$repetitions"
+  fi
 done
 
-log "[DONE] all NORMAL/REDHAT runs completed"
+# 라운드 → 설정 → 모드 순서로 실행
+for ((pair=1; pair<=max_rounds; pair++)); do
+  log "[ROUND] $pair/$max_rounds"
+
+  for profile_index in "${!PLAN_NAMES[@]}"; do
+    repetitions="${PLAN_RUNS[$profile_index]}"
+
+    # 목표 반복 횟수를 채운 설정은 건너뜀
+    if (( pair > repetitions )); then
+      continue
+    fi
+
+    PROFILE_NAME="${PLAN_NAMES[$profile_index]}"
+    PROFILE_ASSIGNMENTS="${PLAN_SETTINGS[$profile_index]}"
+    PROFILE_MODES="${PLAN_MODES[$profile_index]}"
+
+    read -r -a ORDER <<< "$PROFILE_MODES"
+
+    # 한 설정 내 NORMAL/REDHAT 순서 무작위화
+    if [[ "$RANDOMIZE_PAIR_ORDER" == 1 && ${#ORDER[@]} -eq 2 ]] \
+        && (( RANDOM % 2 )); then
+      ORDER=("${ORDER[1]}" "${ORDER[0]}")
+    fi
+
+    log "[PROFILE] $PROFILE_NAME repetition=$pair/$repetitions"
+
+    for mode in "${ORDER[@]}"; do
+      run_one "$mode" "$pair"
+      sleep "$BETWEEN_RUN_SLEEP"
+    done
+
+    sleep "$BETWEEN_PROFILE_SLEEP"
+  done
+done
+log "[DONE] all profiles completed for CCA=$CC; stop here to change sender CCA."

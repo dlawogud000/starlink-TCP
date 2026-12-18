@@ -66,5 +66,8 @@ logs/*
 
 Downloads/*
 bin/redhat_monitor/*eval
+bin/redhat_monitor/monitor_runs/**
 
 tmp/**/**
+
+*.zip

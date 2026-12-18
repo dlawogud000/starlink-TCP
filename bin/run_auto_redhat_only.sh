@@ -33,12 +33,12 @@ source "$BASE_DIR/config/experiment.conf"
 # ------------------------------------------------------------
 # Experiment settings
 # ------------------------------------------------------------
-CC="${CC:-bbr}"
+CC="${CC:-cubic}"
 DIRECTION="${DIRECTION:-downlink}"
 FLOWS="${FLOWS:-2}"
 TRANSPORT="${TRANSPORT:-tcp}"
 
-REDHAT_RUNS="${REDHAT_RUNS:-${PAIR_RUNS:-3}}"
+REDHAT_RUNS="${REDHAT_RUNS:-${PAIR_RUNS:-1}}"
 BETWEEN_RUN_SLEEP="${BETWEEN_RUN_SLEEP:-30}"
 
 GATEWAY_IP="${GATEWAY_IP:-192.168.1.1}"
